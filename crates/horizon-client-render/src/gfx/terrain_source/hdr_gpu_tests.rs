@@ -61,7 +61,8 @@ fn render_specialized(
             &[20.0, 50.0, 25.0, 60.0]
         },
     );
-    write("filtering", &[0.0, 16.0, 0.0, 0.0]);
+    // The alpha tiers are only emitted for HDR output.
+    write("filtering", &[0.0, 16.0, 0.0, 1.0]);
     if variant == 3 {
         write(
             "colored_lights",
@@ -102,20 +103,26 @@ fn render_specialized(
     });
     let textured = variant == 36;
     let edge = if textured { 16 } else { 1 };
-    let white = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: edge,
-            height: edge,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+    // GL fixes the texture target at allocation. A single-layer 2D
+    // lightmap cannot double as the 2D array used by the sprite sampler.
+    let texture = |layers| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: edge,
+                height: edge,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    };
+    let white = texture(1);
+    let sprites = texture(2);
     let texels: Vec<u8> = if textured {
         (0..256u32)
             .flat_map(|i| {
@@ -130,17 +137,19 @@ fn render_specialized(
     } else {
         vec![255, 255, 255, alpha]
     };
-    queue.write_texture(
-        white.as_image_copy(),
-        &texels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(edge * 4),
-            rows_per_image: Some(edge),
-        },
-        white.size(),
-    );
-    let array = white.create_view(&wgpu::TextureViewDescriptor {
+    for target in [&white, &sprites] {
+        queue.write_texture(
+            target.as_image_copy(),
+            &texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(edge * 4),
+                rows_per_image: Some(edge),
+            },
+            white.size(),
+        );
+    }
+    let array = sprites.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
@@ -204,6 +213,8 @@ fn render_specialized(
     let instance_attributes = wgpu::vertex_attr_array![5=>Float32x4];
     let constants: &[(&str, f64)] = if settled == 2 {
         &[("TERRAIN_FILTERING", 0.0), ("TERRAIN_FULLY_VISIBLE", 1.0)]
+    } else if settled == 3 {
+        &[("TERRAIN_FILTERING", 4.0)]
     } else {
         &[]
     };
@@ -412,6 +423,28 @@ fn specialized_sampling_preserves_textured_edges_and_cutouts() {
         "Empty test image"
     );
     assert_eq!(expected, actual, "Textured sampling/cutout pixels changed");
+}
+
+#[test]
+fn turbo_sampling_preserves_uniform_texels_lighting_and_cutouts() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let source = super::terrain_shader(false);
+    // Hardware filtering can soften textured edges. Uniform texels must
+    // retain the same color, discard, fog, light and HDR mask in both paths.
+    for variant in [0, 1, 3, 35] {
+        for alpha in [0, 255] {
+            let expected =
+                render_specialized(&device, &queue, &source, variant, false, alpha, false, 1);
+            let actual =
+                render_specialized(&device, &queue, &source, variant, false, alpha, false, 3);
+            assert_eq!(expected, actual, "scene {variant}, alpha {alpha}");
+            if alpha == 255 {
+                assert!(actual[..128].iter().any(|&v| v != 0));
+            }
+        }
+    }
 }
 
 #[test]

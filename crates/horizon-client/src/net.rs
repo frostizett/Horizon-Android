@@ -939,7 +939,8 @@ fn configure(
             cfg::Clientbound::Disconnect(d) => return Err(Reason::tag(&d.reason, lang)),
             cfg::Clientbound::FinishConfiguration(_) => {
                 registries.custom_components = content_verified;
-                if reader.compat.is_some() {
+                if let Some(adapter) = &mut reader.compat {
+                    adapter.configure(&registries);
                     // 1.21 sends a single world time. Expose that clock under
                     // the name used by Remote's native daylight cycle.
                     registries

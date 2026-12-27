@@ -39,7 +39,7 @@ pub(super) fn light(r: &mut Reader) -> Result<LightData> {
 }
 
 impl Version {
-    fn palette(self, r: &mut Reader, w: &mut Writer, blocks: bool) -> Result<()> {
+    fn palette(self, r: &mut Reader, w: &mut Writer, blocks: bool) -> Result<usize> {
         let bits = r.u8()?;
         let size = if blocks { 4096 } else { 64 };
         let direct = bits > if blocks { 8 } else { 3 };
@@ -83,15 +83,21 @@ impl Version {
         } else {
             w.bytes(r.bytes(words * 8)?);
         }
-        Ok(())
+        Ok(words)
     }
 
-    pub(super) fn sections(self, data: &[u8], blocks: bool) -> Result<Vec<u8>> {
+    pub(super) fn sections(
+        self,
+        data: &[u8],
+        blocks: bool,
+        expected: Option<usize>,
+    ) -> Result<Vec<u8>> {
         let mut r = Reader::new(data);
         let mut w = Writer::new();
         w.data.reserve(data.len());
         let mut count = 0;
-        while r.remaining() > 0 {
+        let mut padding = 0;
+        while r.remaining() > 0 && Some(count) != expected {
             count += 1;
             if count > 256 {
                 return Err(Error::new("too many sections in 1.21 column"));
@@ -100,14 +106,33 @@ impl Version {
                 w.i16(r.i16()?);
                 // Old sections contain no separate count of fluid cells.
                 w.i16(0);
-                self.palette(&mut r, &mut w, true)?;
+                let words = self.palette(&mut r, &mut w, true)?;
+                padding += crate::buf::varint_size(words as i32);
             }
-            self.palette(&mut r, &mut w, false)?;
+            let words = self.palette(&mut r, &mut w, false)?;
+            padding += crate::buf::varint_size(words as i32);
+        }
+        if expected.is_some_and(|n| n != count || n == 0) {
+            return Err(Error::new("incomplete 1.21 column"));
+        }
+        // Vanilla 1.21.5 sizes the column with the former VarInt word counts
+        // but no longer writes them. The unused tail is zero-filled. Accept
+        // only that exact tail after every section of the dimension was read.
+        if r.remaining() != 0
+            && (self.0 != 770
+                || r.remaining() != padding
+                || r.bytes(padding)?.iter().any(|&b| b != 0))
+        {
+            return Err(Error::new("unexpected trailing data in 1.21 column"));
         }
         Ok(w.data)
     }
 
-    pub(super) fn column(self, r: &mut Reader) -> Result<play::LevelChunkWithLight> {
+    pub(super) fn column(
+        self,
+        r: &mut Reader,
+        expected: Option<usize>,
+    ) -> Result<play::LevelChunkWithLight> {
         let (x, z) = (r.i32()?, r.i32()?);
         let heightmaps = if self.0 <= 769 {
             // The client reconstructs height information from the block data.
@@ -117,7 +142,7 @@ impl Version {
             Heightmaps::read(r)?
         };
         let n = r.count(2 << 20)?;
-        let buffer = self.sections(r.bytes(n)?, true)?;
+        let buffer = self.sections(r.bytes(n)?, true, expected)?;
         let mut block_entities = List::<BlockEntityInfo>::read(r)?;
         block_entities.retain_mut(|e| {
             let Some(kind) = self.maps().block_entity_type.get(e.kind) else {

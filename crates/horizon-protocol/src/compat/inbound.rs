@@ -14,6 +14,10 @@ impl Decoder {
     fn spawn(&mut self, r: &mut Reader) -> Result<play::SpawnInfo> {
         let dimension_type = r.varint()?;
         self.dimension = Ident::read(r)?;
+        self.section_count = self
+            .dimension_sections
+            .get(dimension_type as usize)
+            .copied();
         let seed = r.i64()?;
         let game_type = i32::from(r.u8()?);
         let previous = i32::from(r.i8()?);
@@ -83,11 +87,11 @@ impl Decoder {
                 z: r.varint()?,
                 light: super::chunks::light(r)?,
             }),
-            id::LEVEL_CHUNK_WITH_LIGHT => C::LevelChunkWithLight(v.column(r)?),
+            id::LEVEL_CHUNK_WITH_LIGHT => C::LevelChunkWithLight(v.column(r, self.section_count)?),
             id::CHUNKS_BIOMES => {
                 let mut p = play::ChunksBiomes::read(r)?;
                 for c in &mut p.chunks {
-                    c.buffer = v.sections(&c.buffer, false)?;
+                    c.buffer = v.sections(&c.buffer, false, self.section_count)?;
                 }
                 C::ChunksBiomes(p)
             }

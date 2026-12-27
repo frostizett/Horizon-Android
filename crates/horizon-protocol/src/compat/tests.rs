@@ -126,7 +126,7 @@ fn indexed_and_direct_section_palettes_and_malformed_lengths() {
             if protocol <= 769 {
                 w.varint(0);
             }
-            let buffer = v.sections(&w.data, true).unwrap();
+            let buffer = v.sections(&w.data, true, Some(1)).unwrap();
             let c = ChunkData {
                 heightmaps: vec![],
                 buffer,
@@ -139,11 +139,11 @@ fn indexed_and_direct_section_palettes_and_malformed_lengths() {
             }
             assert_eq!(sections[0].biomes.get(42), 2);
             w.data.pop();
-            assert!(v.sections(&w.data, true).is_err());
+            assert!(v.sections(&w.data, true, Some(1)).is_err());
         }
     }
     for bad in [&[0, 0, 255][..], &[0, 0, 4, 0], &[0, 0, 0, 5, 1, 0]] {
-        assert!(version().sections(bad, true).is_err());
+        assert!(version().sections(bad, true, Some(1)).is_err());
     }
 }
 
@@ -183,4 +183,27 @@ fn inventory_uses_the_peer_registry_and_old_cursor_sentinels() {
     });
     let sent = outgoing(v, packet);
     assert_eq!(&sent[0][1..], &[0, 36, 2, 160, 6, 0, 0]);
+}
+
+#[test]
+fn only_770_allows_exact_zero_padding_after_the_dimension_sections() {
+    let v = Version::from_status(770).unwrap();
+    // One four-bit block palette (256 words), then 23 empty sections.
+    let mut column = vec![0, 1, 4, 1, 0];
+    column.resize(column.len() + 256 * 8 + 2 + 23 * 6, 0);
+    let parsed = v.sections(&column, true, Some(24)).unwrap();
+    assert!(v.sections(&column, true, Some(25)).is_err());
+    column.extend([0; 49]);
+    assert_eq!(v.sections(&column, true, Some(24)).unwrap(), parsed);
+    assert!(
+        Version::from_status(771)
+            .unwrap()
+            .sections(&column, true, Some(24))
+            .is_err()
+    );
+    *column.last_mut().unwrap() = 1;
+    assert!(v.sections(&column, true, Some(24)).is_err());
+    column.pop();
+    assert!(v.sections(&column, true, Some(24)).is_err());
+    assert_eq!(v.sections(&[0; 6], false, Some(2)).unwrap(), [0; 4]);
 }

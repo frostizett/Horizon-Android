@@ -97,6 +97,11 @@
 Таблицы числовых соответствий получены из отчётов официального генератора
 данных. При сверке форматов пакетов использовалось описание
 [PrismarineJS minecraft-data](https://github.com/PrismarineJS/minecraft-data).
+Для пар 1.21/1.21.1, 1.21.2/1.21.3, 1.21.7/1.21.8 и 1.21.9/1.21.10
+сверены все используемые таблицы. В каждой паре они совпадают.
+Декодер берёт число секций из реестра измерений. Для 1.21.5 он допускает
+нулевой хвост ровно той длины, которую раньше занимали счётчики слов
+палитр. Лишние ненулевые байты и неполные секции отклоняются.
 Исходные отчёты, сетевые записи, игровые JAR и ассеты в Git не входят.
 
 Реализованы выбор протокола при входе, профиль, конфигурация, перевод ID
@@ -133,7 +138,8 @@ python3 tools/check_public_tree.py
 python3 -m unittest discover -s tests -p 'test_android*.py'
 cargo test --locked -p horizon-protocol --lib
 cargo test --locked --no-default-features -p horizon-client-render --lib -- \
-  gfx::upload_budget mesher::reuse_tests::padded_ gfx::native_material
+  gfx::upload_budget mesher::reuse_tests::padded_ gfx::native_material \
+  gfx::terrain_source::hdr_gpu_tests::turbo_sampling
 ```
 
 GitHub Actions создаёт одноразовый ключ, если нет отдельного ключа Turbo.

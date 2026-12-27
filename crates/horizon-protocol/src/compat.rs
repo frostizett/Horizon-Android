@@ -104,6 +104,8 @@ pub struct Decoder {
     pub version: Version,
     pub online_mode: bool,
     dimension: String,
+    dimension_sections: Vec<usize>,
+    section_count: Option<usize>,
     chat_index: i32,
 }
 impl Decoder {
@@ -112,8 +114,17 @@ impl Decoder {
             version,
             online_mode: false,
             dimension: "minecraft:overworld".into(),
+            dimension_sections: Vec::new(),
+            section_count: None,
             chat_index: 0,
         }
+    }
+    /// Rebuild the table on every configuration, including a proxy transfer.
+    pub fn configure(&mut self, registries: &crate::registry::Dynamic) {
+        self.section_count = None;
+        self.dimension_sections = (0..registries.len("minecraft:dimension_type"))
+            .map(|id| registries.dimension(id as i32).sections())
+            .collect();
     }
     pub fn packet_id(&self, remote: i32) -> Option<i32> {
         self.version.maps().play_clientbound.get(remote)

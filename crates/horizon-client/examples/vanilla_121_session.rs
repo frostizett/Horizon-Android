@@ -49,6 +49,7 @@ mod loopback {
         let mut item_verified = !exercise_slots;
         let mut slot_cleared = !exercise_slots;
         let mut requested = false;
+        let mut count_after = None;
         let mut response = false;
         let mut batches = 0;
         let mut solid = false;
@@ -126,14 +127,9 @@ mod loopback {
                                             item: Some(horizon_protocol::item::Stack::new(1012, 3)),
                                         },
                                     ));
-                                    for cmd in [
-                                        "clear @s minecraft:diamond 0",
-                                        "clear @s minecraft:diamond",
-                                    ] {
-                                        session.send(S::ChatCommand(play::ChatCommand {
-                                            command: cmd.into(),
-                                        }));
-                                    }
+                                    // 1.21.11 can dispatch chat commands ahead
+                                    // of writes queued for the game thread.
+                                    count_after = Some(Instant::now() + Duration::from_secs(1));
                                 }
                                 requested = true;
                             }
@@ -143,13 +139,27 @@ mod loopback {
                                 horizon_protocol::text::plain(&p.content, &Default::default());
                             println!("server reply {message}");
                             response |= message.contains("commands.list");
-                            item_verified |= message.contains("commands.clear.test.single");
+                            // Wait for the count before clearing. Vanilla may
+                            // execute the commands on separate server ticks.
+                            if !item_verified && message.contains("commands.clear.test.single") {
+                                item_verified = true;
+                                slot_cleared = false;
+                                session.send(S::ChatCommand(play::ChatCommand {
+                                    command: "clear @s minecraft:diamond".into(),
+                                }));
+                            }
                         }
                         C::Ping(p) => session.send(S::Pong(p)),
                         _ => {}
                     },
                     _ => {}
                 }
+            }
+            if batches >= 4 && count_after.is_some_and(|t| Instant::now() >= t) {
+                count_after = None;
+                session.send(S::ChatCommand(play::ChatCommand {
+                    command: "clear @s minecraft:diamond 0".into(),
+                }));
             }
             if confirmed
                 && solid
