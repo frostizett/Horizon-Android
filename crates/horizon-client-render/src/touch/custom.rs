@@ -403,7 +403,9 @@ impl TouchControls {
             let now_on = !all_latched;
             for tok in active {
                 if now_on {
-                    if self.latched_custom.insert(tok.clone()) {
+                    if self.latched_custom.insert(tok.clone())
+                        && !self.custom_fingers.values().any(|keys| keys.contains(&tok))
+                    {
                         self.custom_events.push((tok, true));
                     }
                 } else if self.latched_custom.remove(&tok) {
@@ -426,12 +428,14 @@ impl TouchControls {
             return false;
         }
 
-        let mut to_emit = Vec::with_capacity(active.len());
+        // Match release_custom_finger_key: a key is down from its first
+        // owner to its last. A second finger must not fire the action again.
         for tok in &active {
-            to_emit.push((tok.clone(), true));
+            if !self.held_custom_tokens().any(|held| held == tok) {
+                self.custom_events.push((tok.clone(), true));
+            }
         }
         self.custom_fingers.insert(id, active);
-        self.custom_events.extend(to_emit);
 
         if placement.passthrough && !self.in_menu {
             self.passthrough_fingers.insert(id);

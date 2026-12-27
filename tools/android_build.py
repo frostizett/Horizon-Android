@@ -182,7 +182,7 @@ def main():
         return
     if not args.skip_rust:
         for selection, host_features in manifests:
-            run(['cargo', 'build', *selection, '--target', target, '--profile', args.profile, *host_features], cwd=ROOT, env=environment)
+            run(['cargo', 'build', '--locked', *selection, '--target', target, '--profile', args.profile, *host_features], cwd=ROOT, env=environment)
     if args.rust_only:
         return
     output = ROOT / '.local/android/apk' / args.abi

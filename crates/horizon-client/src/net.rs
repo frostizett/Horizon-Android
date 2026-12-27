@@ -8,7 +8,7 @@
 //! encrypts the connection (ClientHandshakePacketListenerImpl.handleHello).
 use crate::auth::AuthSession;
 use horizon_protocol::{
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, compat,
     connection::{ConnReader, ConnWriter, Connection, Counters},
     crypto::{generate_secret, offline_uuid, server_hash},
     packets::{Empty, configuration as cfg, handshake, login, play},
@@ -272,7 +272,7 @@ impl Session {
             return;
         }
         if let Some(w) = writer.as_mut()
-            && w.send(&packet.encode()).is_err()
+            && w.send_play(&packet).is_err()
         {
             w.shutdown();
         }
@@ -281,15 +281,15 @@ impl Session {
     pub fn send_pack_status(&self, id: u128, action: i32) {
         let status = cfg::ResourcePackResponse { id, action };
         let mut writer = self.writer.lock().unwrap();
-        let body = if self.configuring.load(Ordering::Relaxed) {
-            cfg::Serverbound::ResourcePack(status).encode()
-        } else {
-            play::Serverbound::ResourcePack(status).encode()
-        };
-        if let Some(w) = writer.as_mut()
-            && w.send(&body).is_err()
-        {
-            w.shutdown();
+        if let Some(w) = writer.as_mut() {
+            let result = if self.configuring.load(Ordering::Relaxed) {
+                w.send_configuration(&cfg::Serverbound::ResourcePack(status))
+            } else {
+                w.send_play(&play::Serverbound::ResourcePack(status))
+            };
+            if result.is_err() {
+                w.shutdown();
+            }
         }
     }
     /// ServerboundCustomClickActionPacket (a dialog's answer), in whichever
@@ -300,22 +300,22 @@ impl Session {
             payload,
         };
         let mut writer = self.writer.lock().unwrap();
-        let body = if self.configuring.load(Ordering::Relaxed) {
-            cfg::Serverbound::CustomClickAction(click).encode()
-        } else {
-            play::Serverbound::CustomClickAction(click).encode()
-        };
-        if let Some(w) = writer.as_mut()
-            && w.send(&body).is_err()
-        {
-            w.shutdown();
+        if let Some(w) = writer.as_mut() {
+            let result = if self.configuring.load(Ordering::Relaxed) {
+                w.send_configuration(&cfg::Serverbound::CustomClickAction(click))
+            } else {
+                w.send_play(&play::Serverbound::CustomClickAction(click))
+            };
+            if result.is_err() {
+                w.shutdown();
+            }
         }
     }
     /// ServerboundAcceptCodeOfConductPacket, sent in configuration.
     pub fn accept_code_of_conduct(&self) {
         let mut writer = self.writer.lock().unwrap();
         if let Some(w) = writer.as_mut()
-            && w.send(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
+            && w.send_configuration(&cfg::Serverbound::AcceptCodeOfConduct(Empty))
                 .is_err()
         {
             w.shutdown();
@@ -540,6 +540,7 @@ fn run(
     resources: &Path,
     lan: bool,
 ) -> Result<Reason, Reason> {
+    let mut version = None;
     let (host, port, mut c) = if let Some(pipe) = local {
         (address.to_owned(), 0, Connection::local(pipe))
     } else {
@@ -559,6 +560,15 @@ fn run(
                 target
             }
         };
+        // Probe on the network worker only. Single player and the native
+        // friends relay never negotiate a foreign version. Servers that hide
+        // status still get a normal native login.
+        if !address.starts_with(FRIEND) {
+            version = ping(address, Duration::from_secs(3))
+                .ok()
+                .and_then(|(status, _)| status["version"]["protocol"].as_i64())
+                .and_then(compat::Version::from_status);
+        }
         let (c, host, port) = connect_tcp(&host, port, address.starts_with(FRIEND), READ_TIMEOUT)
             .map_err(Reason::plain)?;
         (host, port, c)
@@ -567,7 +577,7 @@ fn run(
     let e = |e: horizon_protocol::Error| Reason::plain(connection_lost(e, lang));
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
-            protocol: PROTOCOL_VERSION,
+            protocol: version.map_or(PROTOCOL_VERSION, compat::Version::protocol),
             host: host.clone(),
             port,
             intent: if transferred {
@@ -589,9 +599,14 @@ fn run(
         .encode(),
     )
     .map_err(e)?;
+    let mut online_mode = false;
     let profile = loop {
         let (id, payload) = c.recv().map_err(e)?;
-        match login::Clientbound::decode(id, &payload).map_err(e)? {
+        let packet = match version {
+            Some(v) => v.login(id, &payload),
+            None => login::Clientbound::decode(id, &payload),
+        };
+        match packet.map_err(e)? {
             login::Clientbound::Compression(p) => c.set_compression(p.threshold),
             login::Clientbound::LoginFinished(p) => {
                 c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
@@ -602,6 +617,7 @@ fn run(
                 return Ok(Reason::component(&p.reason_json, lang));
             }
             login::Clientbound::Hello(hello) => {
+                online_mode = hello.should_authenticate;
                 status(send, &tr(lang, "connect.authorizing"));
                 let key = RsaPublicKey::from_der(&hello.public_key)
                     .map_err(|err| Reason::plain(format!("Protocol error: {err}")))?;
@@ -675,16 +691,21 @@ fn run(
         }
     };
     status(send, &tr(lang, "connect.joining"));
-    c.send(&cfg::Serverbound::ClientInformation(info).encode())
+    if let Some(v) = version {
+        let mut decoder = compat::Decoder::new(v);
+        decoder.online_mode = online_mode;
+        c.reader.compat = Some(decoder);
+        c.writer.compat = Some(compat::Encoder::new(v));
+    }
+    c.writer
+        .send_configuration(&cfg::Serverbound::ClientInformation(info))
         .map_err(e)?;
-    c.send(
-        &cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+    c.writer
+        .send_configuration(&cfg::Serverbound::CustomPayload(cfg::CustomPayload {
             channel: "minecraft:brand".into(),
             data: brand(),
-        })
-        .encode(),
-    )
-    .map_err(e)?;
+        }))
+        .map_err(e)?;
     let (mut reader, writer) = c.split();
     *shared_writer.lock().unwrap() = Some(writer);
     let registries = configure(
@@ -725,8 +746,17 @@ fn receive_play(
         let (id, payload) = reader
             .recv()
             .map_err(|e| Reason::plain(connection_lost(e, lang)))?;
-        let packet = match play::Clientbound::decode(id, &payload) {
-            Ok(p) => p,
+        let (id, decoded) = if let Some(adapter) = &mut reader.compat {
+            let Some(native) = adapter.packet_id(id) else {
+                continue;
+            };
+            (native, adapter.decode(native, &payload))
+        } else {
+            (id, play::Clientbound::decode(id, &payload).map(Some))
+        };
+        let packet = match decoded {
+            Ok(Some(p)) => p,
+            Ok(None) => continue,
             Err(err) => {
                 let name = horizon_protocol::ids::name(
                     horizon_protocol::State::Play,
@@ -738,9 +768,16 @@ fn receive_play(
                 continue;
             }
         };
+        if reader.compat.is_some()
+            && let play::Clientbound::Login(login) = &packet
+            && let Some(w) = shared_writer.lock().unwrap().as_mut()
+            && let Some(encoder) = &mut w.compat
+        {
+            encoder.player_id = login.player_id;
+        }
         let reply = |p: play::Serverbound| {
             if let Some(w) = shared_writer.lock().unwrap().as_mut() {
-                let _ = w.send(&p.encode());
+                let _ = w.send_play(&p);
             }
         };
         match packet {
@@ -755,7 +792,7 @@ fn receive_play(
             play::Clientbound::StartConfiguration(_) => {
                 let _ = send.send(Event::Reconfiguring);
                 if let Some(w) = shared_writer.lock().unwrap().as_mut() {
-                    let _ = w.send(&play::Serverbound::ConfigurationAcknowledged(Empty).encode());
+                    let _ = w.send_play(&play::Serverbound::ConfigurationAcknowledged(Empty));
                     configuring.store(true, Ordering::Relaxed);
                 }
                 let registries = configure(
@@ -822,7 +859,7 @@ fn configure(
     let reply = |p: cfg::Serverbound| -> Result<(), Reason> {
         match writer.lock().unwrap().as_mut() {
             Some(w) => w
-                .send(&p.encode())
+                .send_configuration(&p)
                 .map_err(|e| Reason::plain(connection_lost(e, lang))),
             None => Err(Reason::plain("Disconnected")),
         }
@@ -831,6 +868,14 @@ fn configure(
         let (id, payload) = reader
             .recv()
             .map_err(|e| Reason::plain(connection_lost(e, lang)))?;
+        let id = if let Some(adapter) = &reader.compat {
+            let Some(mapped) = adapter.version.config_id(id) else {
+                continue;
+            };
+            mapped
+        } else {
+            id
+        };
         match cfg::Clientbound::decode(id, &payload)
             .map_err(|e| Reason::plain(connection_lost(e, lang)))?
         {
@@ -894,9 +939,17 @@ fn configure(
             cfg::Clientbound::Disconnect(d) => return Err(Reason::tag(&d.reason, lang)),
             cfg::Clientbound::FinishConfiguration(_) => {
                 registries.custom_components = content_verified;
+                if reader.compat.is_some() {
+                    // 1.21 sends a single world time. Expose that clock under
+                    // the name used by Remote's native daylight cycle.
+                    registries
+                        .registries
+                        .entry("minecraft:world_clock".into())
+                        .or_insert_with(|| vec![("minecraft:overworld".into(), None)]);
+                }
                 let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
                 let w = w.as_mut().ok_or_else(|| Reason::plain("Disconnected"))?;
-                w.send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
+                w.send_configuration(&cfg::Serverbound::FinishConfiguration(Empty))
                     .map_err(|e| Reason::plain(connection_lost(e, lang)))?;
                 configuring.store(false, Ordering::Relaxed);
                 return Ok(registries);
@@ -1121,6 +1174,17 @@ mod tests {
             Arc::new(Language::new()),
             PathBuf::new(),
         );
+        // The separate status socket may be closed by a server that hides its version.
+        let (probe, _) = listener.accept().unwrap();
+        let mut probe = Connection::from_stream(probe).unwrap();
+        let (id, body) = probe.recv().unwrap();
+        let handshake::Serverbound::Intention(status) =
+            handshake::Serverbound::decode(id, &body).unwrap()
+        else {
+            panic!("no status")
+        };
+        assert_eq!(status.intent, handshake::STATUS);
+        drop(probe);
         let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

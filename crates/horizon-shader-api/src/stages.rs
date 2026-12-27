@@ -896,10 +896,34 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
     if kind == StageKind::Material
         && let Some(vertex) = &m.vertex
     {
+        // An option may be used in both stages. Merge only identical,
+        // single-line declarations and retain line numbers for diagnostics.
+        let declared: std::collections::HashSet<_> = stage
+            .into_iter()
+            .flat_map(|s| s.files.iter().chain(std::iter::once(&s.file)))
+            .filter_map(|path| pack.source(path))
+            .flat_map(str::lines)
+            .map(str::trim)
+            .filter(|s| {
+                s.starts_with("override ") && s.ends_with(';') && s.matches(';').count() == 1
+            })
+            .collect();
         for extra in vertex.files.iter().chain(std::iter::once(&vertex.file)) {
             let own = stage.is_some_and(|s| s.files.contains(extra));
-            if !own && !m.shared.contains(extra) {
-                push(extra, pack.source(extra).unwrap_or_default());
+            if !own && !m.shared.contains(extra) && extra != file {
+                let source: String = pack
+                    .source(extra)
+                    .unwrap_or_default()
+                    .split_inclusive('\n')
+                    .map(|line| {
+                        if declared.contains(line.trim()) {
+                            "\n"
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                push(extra, &source);
             }
         }
     }

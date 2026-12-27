@@ -10,7 +10,7 @@ fn padded_reuse_resets_missing_neighbors_and_matches_chunk_reads_across_layouts(
         let mut center = Chunk::with_layout(0, 0, layout);
         center.set(0, base_y, 0, 7);
         center.set(15, base_y + 15, 15, 9);
-        center.sections[1].light = crate::chunk::Light::Full(Box::new(
+        std::sync::Arc::make_mut(&mut center.sections[1]).light = crate::chunk::Light::Full(Box::new(
             std::array::from_fn(|i| (i ^ (i >> 7)) as u8),
         ));
         let mut neighbor = Chunk::with_layout(1, 0, layout);

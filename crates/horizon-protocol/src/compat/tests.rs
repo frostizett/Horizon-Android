@@ -1,0 +1,186 @@
+use super::*;
+use crate::{
+    chunk::{ChunkData, storage_len},
+    ids::play::{clientbound as cb, serverbound as sb},
+    item::Stack,
+    packets::{
+        Empty,
+        play::{Clientbound as C, Serverbound as S},
+    },
+};
+
+fn version() -> Version {
+    Version::from_status(767).unwrap()
+}
+
+fn outgoing(v: Version, packet: S) -> Vec<Vec<u8>> {
+    let mut result = Vec::new();
+    Encoder::new(v)
+        .send(&packet, |bytes| {
+            result.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    result
+}
+
+#[test]
+fn maps_have_bounds_gaps_and_bidirectional_items() {
+    for version in [0, 766, 775, 777, i64::MAX] {
+        assert!(Version::from_status(version).is_none());
+    }
+    for protocol in 767..=774 {
+        let v = Version::from_status(protocol).unwrap();
+        let m = v.maps();
+        assert_eq!(v.protocol() as i64, protocol);
+        assert!(m.states.get(-1).is_none());
+        assert!(m.states.get(65536).is_none());
+        assert!(m.states.get(65535).is_none());
+        for (src, inverse) in [
+            (m.item, m.out_item),
+            (m.data_component_type, m.out_component),
+        ] {
+            for id in 0..4096 {
+                if let Some(native) = src.get(id) {
+                    assert_eq!(inverse.get(native), Some(id));
+                }
+            }
+        }
+        assert!(m.play_serverbound.get(sb::CHUNK_BATCH_RECEIVED).is_some());
+        assert!(m.play_serverbound.get(sb::ATTACK).is_none());
+        assert_eq!(m.states.map(0).unwrap(), 0);
+    }
+    let m = version().maps();
+    assert_eq!(m.play_clientbound.get(0x40), Some(cb::PLAYER_POSITION));
+    assert_eq!(m.play_serverbound.get(sb::CLIENT_TICK_END), None);
+    assert_eq!(m.play_serverbound.get(sb::CHUNK_BATCH_RECEIVED), Some(8));
+}
+
+#[test]
+fn position_and_ack_are_not_native_layouts() {
+    let mut w = Writer::new();
+    for x in [1.5, 65.0, -3.25] {
+        w.f64(x);
+    }
+    w.f32(70.);
+    w.f32(-20.);
+    w.u8(0);
+    w.varint(153);
+    let mut d = Decoder::new(version());
+    let Some(C::PlayerPosition(pos)) = d.decode(cb::PLAYER_POSITION, &w.data).unwrap() else {
+        panic!()
+    };
+    assert_eq!(pos.teleport, 153);
+    let [x, y, z] = pos.position;
+    let replies = outgoing(
+        version(),
+        S::AcceptTeleportation(play::AcceptTeleportation {
+            id: pos.teleport,
+            x,
+            y,
+            z,
+            yaw: pos.yaw,
+            pitch: pos.pitch,
+        }),
+    );
+    assert_eq!(replies.len(), 2);
+    assert_eq!(&replies[0], &[0, 153, 1]);
+    assert_eq!(replies[1][0], 0x1b);
+    assert_eq!(&replies[1][1..], &w.data[..33]);
+    assert!(outgoing(version(), S::ClientTickEnd(Empty)).is_empty());
+    assert_eq!(
+        outgoing(version(), S::Attack(play::Attack { id: 15 })),
+        vec![vec![0x16, 15, 1, 0]]
+    );
+}
+
+#[test]
+fn indexed_and_direct_section_palettes_and_malformed_lengths() {
+    for protocol in 767..=774 {
+        let v = Version::from_status(protocol).unwrap();
+        for bits in [0, 4, 15] {
+            let mut w = Writer::new();
+            w.i16(4096);
+            w.u8(bits);
+            if bits == 0 {
+                w.varint(15000);
+            }
+            if bits == 4 {
+                w.varint(2);
+                w.varint(0);
+                w.varint(15000);
+            }
+            let words = storage_len(bits, 4096);
+            if protocol <= 769 {
+                w.varint(words as i32);
+            }
+            for _ in 0..words {
+                w.i64(if bits == 4 {
+                    0x1111111111111111
+                } else {
+                    15000 * 0x200040008001
+                });
+            }
+            w.u8(0);
+            w.varint(2);
+            if protocol <= 769 {
+                w.varint(0);
+            }
+            let buffer = v.sections(&w.data, true).unwrap();
+            let c = ChunkData {
+                heightmaps: vec![],
+                buffer,
+                block_entities: vec![],
+            };
+            let sections = c.sections(1, 16, 6).unwrap();
+            let mapped = v.maps().states.map(15000).unwrap();
+            for index in 0..4096 {
+                assert_eq!(sections[0].states.get(index), mapped);
+            }
+            assert_eq!(sections[0].biomes.get(42), 2);
+            w.data.pop();
+            assert!(v.sections(&w.data, true).is_err());
+        }
+    }
+    for bad in [&[0, 0, 255][..], &[0, 0, 4, 0], &[0, 0, 0, 5, 1, 0]] {
+        assert!(version().sections(bad, true).is_err());
+    }
+}
+
+#[test]
+fn legacy_light_masks_use_least_significant_bits_of_network_longs() {
+    let mut w = Writer::new();
+    w.long_array(&[1 << 10]);
+    w.long_array(&[]);
+    w.long_array(&[]);
+    w.long_array(&[1]);
+    w.varint(1);
+    w.byte_array(&[0x97; 2048]);
+    w.varint(0);
+    let mut reader = Reader::new(&w.data);
+    let data = super::chunks::light(&mut reader).unwrap();
+    assert_eq!(reader.remaining(), 0);
+    let layers = data.layers(12);
+    assert_eq!(layers[10].0.as_ref().unwrap()[0], 0x97);
+    assert_eq!(layers[0].1.as_ref().unwrap()[0], 0);
+    assert_eq!(layers[1], (None, None));
+}
+
+#[test]
+fn inventory_uses_the_peer_registry_and_old_cursor_sentinels() {
+    let v = version();
+    let local = v.maps().item.map(800).unwrap();
+    assert_ne!(local, 800);
+    let mut d = Decoder::new(v);
+    let body = [255, 0, 0, 0, 2, 160, 6, 0, 0];
+    let Some(C::SetCursorItem(item)) = d.decode(cb::CONTAINER_SET_SLOT, &body).unwrap() else {
+        panic!()
+    };
+    assert_eq!(item.item, Some(Stack::new(local, 2)));
+    let packet = S::SetCreativeModeSlot(play::SetCreativeModeSlot {
+        slot: 36,
+        item: item.item,
+    });
+    let sent = outgoing(v, packet);
+    assert_eq!(&sent[0][1..], &[0, 36, 2, 160, 6, 0, 0]);
+}

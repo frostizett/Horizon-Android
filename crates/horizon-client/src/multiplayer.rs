@@ -230,8 +230,10 @@ fn ping_all(servers: &[ServerEntry], pings: &Pings, icons: &Icons, file: &Path) 
                                 save_icon(&file, &address, icon);
                             }
                         }
-                        // OnlineServerEntry: SUCCESSFUL only for this game's protocol.
-                        if protocol == i64::from(horizon_protocol::PROTOCOL_VERSION) {
+                        // Only advertise a match when the session can select a codec.
+                        if protocol == i64::from(horizon_protocol::PROTOCOL_VERSION)
+                            || horizon_protocol::compat::Version::from_status(protocol).is_some()
+                        {
                             Ping::Ok {
                                 motd,
                                 players,

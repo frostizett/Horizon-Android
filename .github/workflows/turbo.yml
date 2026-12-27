@@ -43,6 +43,8 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_android*.py'
           rustc --test --edition=2024 crates/horizon-client/src/adaptive.rs -o "$RUNNER_TEMP/adaptive"
           "$RUNNER_TEMP/adaptive"
+      - name: Test wire codecs and 1.21 translations
+        run: cargo test --locked -p horizon-protocol --lib
       - name: Generate engine tables
         run: python3 tools/android_prepare.py --tables-only --java-home "$JAVA_HOME"
       - name: Compile ARM64
@@ -51,17 +53,29 @@ jobs:
             --java-home "$JAVA_HOME_21_X64" --ndk-version "$NDK" --build-tools-version "$TOOLS"
       - name: Package, sign and audit
         shell: bash
+        env:
+          TURBO_KEY: ${{ secrets.TURBO_KEYSTORE_BASE64 }}
+          HORIZON_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.TURBO_KEYSTORE_PASSWORD }}
+          HORIZON_ANDROID_KEY_ALIAS: ${{ secrets.TURBO_KEY_ALIAS }}
+          HORIZON_ANDROID_KEY_PASSWORD: ${{ secrets.TURBO_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           umask 077
           export HORIZON_ANDROID_KEYSTORE="$RUNNER_TEMP/arm64.p12"
           trap 'rm -f "$HORIZON_ANDROID_KEYSTORE"' EXIT
-          export HORIZON_ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
-          export HORIZON_ANDROID_KEY_ALIAS=arm64
-          export HORIZON_ANDROID_KEY_PASSWORD="$HORIZON_ANDROID_KEYSTORE_PASSWORD"
-          keytool -genkeypair -keystore "$HORIZON_ANDROID_KEYSTORE" -alias "$HORIZON_ANDROID_KEY_ALIAS" \
-            -storepass:env HORIZON_ANDROID_KEYSTORE_PASSWORD -keyalg RSA -keysize 3072 \
-            -validity 10000 -dname "CN=Horizon Turbo ARM64"
+          if [[ -n "$TURBO_KEY" ]]; then
+            : "${HORIZON_ANDROID_KEYSTORE_PASSWORD:?}" "${HORIZON_ANDROID_KEY_ALIAS:?}" "${HORIZON_ANDROID_KEY_PASSWORD:?}"
+            printf %s "$TURBO_KEY" | base64 --decode > "$HORIZON_ANDROID_KEYSTORE"
+            unset TURBO_KEY
+          else
+            echo "::notice::Using an ephemeral signing key for this build only"
+            export HORIZON_ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+            export HORIZON_ANDROID_KEY_ALIAS=arm64
+            export HORIZON_ANDROID_KEY_PASSWORD="$HORIZON_ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -keystore "$HORIZON_ANDROID_KEYSTORE" -alias "$HORIZON_ANDROID_KEY_ALIAS" \
+              -storepass:env HORIZON_ANDROID_KEYSTORE_PASSWORD -keyalg RSA -keysize 3072 \
+              -validity 10000 -dname "CN=Horizon Turbo ARM64"
+          fi
           python3 tools/android_build.py --abi "$ABI" --public --profile release \
             --java-home "$JAVA_HOME_21_X64" --gradle "$(command -v gradle)" \
             --ndk-version "$NDK" --build-tools-version "$TOOLS"

@@ -52,8 +52,7 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
     let sky = f32(light.x);
     let light_norm = min(vec2(block, sky) / 240.0, vec2(1.0));
     let pos = horizon_vertex_move(VertexInput(position + origin, uv,
-        horizon_sprite_material(layer & 0x7fffu), light_norm, vec4(color.rgb, 1.0), face, u32(fluid),
-        position, horizon_sprite_tags(layer & 0x7fffu), emission));
+        horizon_sprite_material(layer & 0x7fffu), light_norm, vec4(color.rgb, 1.0), face, u32(fluid)));
     var out: HorizonMaterialOut;
     out.clip = horizon_terrain_globals.view_proj * vec4(pos, 1.0);
     out.uv = uv;
@@ -89,7 +88,7 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
 // in the pack's frame group (3), one array each, a blank 1x1 without them.
 @group(3) @binding(12) var horizon_pbr_normals: texture_2d_array<f32>;
 @group(3) @binding(13) var horizon_pbr_specular: texture_2d_array<f32>;
-fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
+fn horizon_block_sample(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
     let s = horizon_terrain_sprite_sampler;
     let idx = layer & 0x7fffu;
     let l = i32(idx % horizon_terrain_SPRITE_SPLIT);
@@ -106,6 +105,9 @@ fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
 }
 fn horizon_block_sprite_size() -> vec2<f32> {
     return vec2<f32>(textureDimensions(horizon_terrain_sprites).xy);
+}
+fn horizon_block_size() -> vec2<f32> {
+    return horizon_block_sprite_size();
 }
 fn horizon_block_pbr_present() -> bool {
     return textureDimensions(horizon_pbr_normals).x > 1u;
@@ -237,6 +239,12 @@ fn vertex_shim(material_source: &str, vertex_stage: Option<&CheckedStage>) -> St
     let mut out = String::new();
     if !material_source.contains("struct VertexInput {") {
         out += &horizon_shader_api::inputs::VERTEX_INPUT.wgsl();
+    }
+    // Current CheckedStage sources already contain the vertex stage. The
+    // separate-stage path also accepts sources produced by older pack loaders.
+    if vertex_stage.is_some() && material_source.contains("fn vertex(") {
+        out += "fn horizon_vertex_move(input: VertexInput) -> vec3<f32> { return vertex(input); }\n";
+        return out;
     }
     if let Some(vs) = vertex_stage {
         let api = if material_source.contains("0.2 prelude") {
@@ -506,13 +514,11 @@ mod tests {
             .find(|s| s.kind == StageKind::Material)
             .unwrap();
         let m = module(ms, vs, &[], &[]).expect("material + vertex with waving_plants compiles");
-        let constants = present_constants(
-            &m,
-            &[
-                ("waving_plants".into(), 1.0),
-                ("wind_speed".into(), 2.0),
-            ],
-        );
+        let values = [
+            ("waving_plants".into(), 1.0),
+            ("wind_speed".into(), 2.0),
+        ];
+        let constants = present_constants(&m, &values);
         assert!(constants.contains(&("waving_plants", 1.0)));
         assert!(constants.contains(&("wind_speed", 2.0)));
     }

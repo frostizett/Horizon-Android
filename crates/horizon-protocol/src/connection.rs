@@ -168,6 +168,7 @@ pub struct Counters {
 }
 
 pub struct ConnReader {
+    pub compat: Option<crate::compat::Decoder>,
     stream: Stream,
     buffer: Vec<u8>,
     decrypt: Option<Cfb8>,
@@ -183,6 +184,7 @@ impl Closer {
 }
 
 pub struct ConnWriter {
+    pub compat: Option<crate::compat::Encoder>,
     stream: Stream,
     encrypt: Option<Cfb8>,
     pub threshold: Option<usize>,
@@ -289,6 +291,7 @@ impl Connection {
         let write = stream.try_clone()?;
         Ok(Self {
             reader: ConnReader {
+                compat: None,
                 stream,
                 buffer: Vec::new(),
                 decrypt: None,
@@ -296,6 +299,7 @@ impl Connection {
                 counters: counters.clone(),
             },
             writer: ConnWriter {
+                compat: None,
                 stream: write,
                 encrypt: None,
                 threshold: None,
@@ -391,6 +395,29 @@ impl ConnReader {
     }
 }
 impl ConnWriter {
+    pub fn send_play(&mut self, packet: &crate::packets::play::Serverbound) -> Result<()> {
+        let Some(mut encoder) = self.compat.take() else {
+            return self.send(&packet.encode());
+        };
+        let result = encoder.send(packet, |body| self.send(body));
+        self.compat = Some(encoder);
+        result
+    }
+
+    pub fn send_configuration(
+        &mut self,
+        packet: &crate::packets::configuration::Serverbound,
+    ) -> Result<()> {
+        if let Some(encoder) = &self.compat {
+            if let Some(body) = encoder.version.configuration(packet) {
+                self.send(&body)?;
+            }
+            Ok(())
+        } else {
+            self.send(&packet.encode())
+        }
+    }
+
     /// Write bytes as they are, with no framing: the legacy server list ping
     /// (`LegacyServerPinger`) is not a framed protocol.
     pub fn write_raw(&mut self, data: &[u8]) -> Result<()> {

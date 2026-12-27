@@ -472,7 +472,19 @@ pub(super) mod tests {
     pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        // The flow kernels store two-channel signed integer vectors. The
+        // portable WebGPU format table alone does not grant storage writes.
+        let features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        if !adapter.features().contains(features)
+            || !adapter.get_texture_format_features(wgpu::TextureFormat::Rg32Sint)
+                .allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING)
+        {
+            return None;
+        }
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            ..Default::default()
+        })).ok()
     }
 
     /// Noise in 4x4 pixel cells, moved by `shift` pixels: what was at `p` is at `p + shift`.

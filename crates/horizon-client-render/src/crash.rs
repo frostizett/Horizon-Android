@@ -459,7 +459,10 @@ pub fn stack_lines(backtrace: &str, from_panic: bool) -> String {
     let first = first
         + frames[first..]
             .iter()
-            .take_while(|(name, _)| name.trim_start_matches('<').starts_with("std::backtrace"))
+            .take_while(|(name, _)| {
+                name.trim_start_matches('<').starts_with("std::backtrace")
+                    || name.contains("::crash::DebugCrash::new")
+            })
             .count();
     frames[first..]
         .iter()
