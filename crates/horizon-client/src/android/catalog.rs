@@ -74,6 +74,9 @@ pub struct Config {
     pub input_host: InputHost,
     pub keypad_controls: bool,
     pub record_performance: bool,
+    pub adaptive_fps: u32,
+    pub performance_hud: bool,
+    pub ultra: bool,
     pub worker_limit: u32,
     pub cache_budget_mib: u32,
     #[serde(flatten)]
@@ -131,6 +134,9 @@ impl Default for Config {
             input_host: InputHost::default(),
             keypad_controls: false,
             record_performance: false,
+            adaptive_fps: 0,
+            performance_hud: false,
+            ultra: false,
             worker_limit: 0,
             cache_budget_mib: 0,
             device: crate::device_preferences::Settings::default(),
@@ -230,6 +236,9 @@ impl Config {
             config.apply_experimental_to_game(home);
             let _ = config.save(home);
         }
+        if !matches!(config.adaptive_fps, 30 | 60 | 90) {
+            config.adaptive_fps = 0;
+        }
         config.name = truncate_player_name(&config.name);
         config.mod_source = crate::shader_catalog::Origin::Horizon;
         config.theme.sanitize();
@@ -321,7 +330,7 @@ impl Config {
             settings.chunk_fade = 1.0;
             settings.view_bobbing = true;
         }
-        if self.super_perf_mode {
+        if self.super_perf_mode || self.ultra {
             settings.render_distance = settings.render_distance.min(8);
             settings.simulation_distance = settings.simulation_distance.min(6);
             settings.menu_blur = 0;
@@ -333,6 +342,17 @@ impl Config {
             settings.graphics_preset = "fast".into();
             settings.horizon.upload_budget_kib = 1536;
         }
+        if self.ultra {
+            settings.render_distance = settings.render_distance.min(6);
+            settings.simulation_distance = settings.simulation_distance.min(5);
+            settings.biome_blend = 0;
+            settings.mipmap_levels = settings.mipmap_levels.min(2);
+            settings.improved_transparency = false;
+            settings.chunk_fade = 0.;
+            settings.horizon.taa = false;
+            settings.horizon.fxaa = false;
+            settings.horizon.pacing = horizon_client::graphics::Pacing::Efficient;
+        }
         settings.horizon.battery = self.battery_perf_mode;
         if self.battery_perf_mode {
             settings.render_distance = settings.render_distance.min(8);
@@ -341,7 +361,7 @@ impl Config {
             settings.vsync = true;
             settings.menu_blur = 0;
             settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
-        } else if self.max_fps_mode || self.super_perf_mode {
+        } else if self.max_fps_mode || self.super_perf_mode || self.ultra {
             settings.max_fps = 260;
             settings.vsync = false;
             settings.horizon.present_mode = horizon_client::graphics::PresentMode::Immediate;
@@ -350,9 +370,15 @@ impl Config {
             settings.horizon.present_mode = horizon_client::graphics::PresentMode::Immediate;
             settings.inactivity_fps_limit = "minimized".into();
         }
+        if self.adaptive_fps != 0 {
+            settings.max_fps = self.adaptive_fps;
+            settings.vsync = true;
+            settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
+            settings.horizon.pacing = horizon_client::graphics::Pacing::Efficient;
+        }
         if self.fast_chunk_upload {
             settings.horizon.upload_budget_kib = settings.horizon.upload_budget_kib.max(4096);
-        } else if !self.super_perf_mode {
+        } else if !self.super_perf_mode && !self.ultra {
             settings.horizon.upload_budget_kib = 2048;
         }
         settings.horizon.cave_culling = true;

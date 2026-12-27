@@ -42,6 +42,11 @@ impl UploadBudget {
             } else {
                 Duration::from_millis(2)
             };
+            let target = crate::android_runtime::target_fps();
+            if target > 0 {
+                budget.fit_frame(target, frame_dt, interactive, max_upload);
+                return budget;
+            }
             let boost = budget.byte_limit >= (4 << 20);
             if frame_dt > Duration::from_millis(22) && !boost {
                 budget.byte_limit = budget.byte_limit.min(1 << 20);
@@ -56,6 +61,19 @@ impl UploadBudget {
             }
         }
         budget
+    }
+    fn fit_frame(&mut self, fps: u32, dt: Duration, interactive: bool, cap: u64) {
+        let slot = Duration::from_secs(1) / fps;
+        let missed = dt > slot + slot / 10;
+        let (divisor, bytes) = if missed {
+            (16, 512 << 10)
+        } else if interactive {
+            (10, cap / 2)
+        } else {
+            (7, cap)
+        };
+        self.byte_limit = self.byte_limit.min(bytes);
+        self.time_limit = Some((slot / divisor).min(Duration::from_millis(3)));
     }
     pub fn new(count_limit: usize, byte_limit: u64, mobile: bool) -> Self {
         Self {
@@ -85,6 +103,20 @@ impl UploadBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adaptive_budget_obeys_deadline_even_with_upload_boost() {
+        let mut budget = UploadBudget::new(0, 4 << 20, true);
+        budget.fit_frame(90, Duration::from_millis(13), false, 4 << 20);
+        assert!(budget.allows(6 << 20, Duration::from_secs(1)));
+        budget.record(256);
+        assert!(!budget.allows(512 << 10, Duration::ZERO));
+        assert!(!budget.allows(1, Duration::from_micros(750)));
+        let mut slow = UploadBudget::new(0, 1024, true);
+        slow.fit_frame(30, Duration::from_millis(33), true, 2 << 20);
+        slow.record(256);
+        assert!(slow.allows(512, Duration::from_millis(2)));
+        assert!(!slow.allows(1024, Duration::ZERO));
+    }
     #[test]
     fn mobile_stops_a_backlog_without_starving_large_sections() {
         let mut budget = UploadBudget::new(0, 0, true);

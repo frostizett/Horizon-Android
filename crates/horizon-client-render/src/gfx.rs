@@ -2095,10 +2095,19 @@ impl Renderer {
                                     blend: Option<wgpu::BlendState>,
                                     settled: bool| {
             let mut constants = sprite_constants.to_vec();
+            let filtering = if cfg!(target_os = "android")
+                && crate::android_runtime::ultra()
+                && info.backend == wgpu::Backend::Vulkan
+                && (info.vendor == 0x13b5 || info.name.contains("Mali"))
+            {
+                ("TERRAIN_FILTERING", 4.0)
+            } else {
+                ("TERRAIN_FILTERING", 0.0)
+            };
             if settled {
-                constants.extend([("TERRAIN_FILTERING", 0.0), ("TERRAIN_FULLY_VISIBLE", 1.0)]);
+                constants.extend([filtering, ("TERRAIN_FULLY_VISIBLE", 1.0)]);
             } else if cfg!(target_os = "android") {
-                constants.push(("TERRAIN_FILTERING", 0.0));
+                constants.push(filtering);
             }
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -5405,6 +5414,14 @@ impl Renderer {
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
     }
+    #[cfg(target_os = "android")]
+    pub fn world_scale_ceiling(&self, configured: u32) -> u32 {
+        if self.pack_post.is_some() || self.native.is_some() { configured.min(75) } else { configured }
+    }
+    #[cfg(target_os = "android")]
+    pub fn set_world_scale(&mut self, percent: u32) {
+        self.world_post.scale = percent.clamp(25, 100) as f32 * 0.01;
+    }
     pub fn world_render_size(&self) -> [u32; 2] {
         [self.config.width, self.config.height]
             .map(|v| ((v as f32 * self.world_post.scale).round() as u32).clamp(1, 8192))
@@ -7435,6 +7452,11 @@ impl Renderer {
             &self.device,
             [self.config.width, self.config.height],
             pack_reads_world,
+            cfg!(target_os = "android")
+                && self.info.backend == wgpu::Backend::Vulkan
+                && self.info.transient_saves_memory == Some(true)
+                && !keep_depth && !culling
+                && self.native.is_none() && self.pack_post.is_none(),
         );
         let (world_view, world_depth) = match &scaled {
             Some((color, depth)) => (color, depth),

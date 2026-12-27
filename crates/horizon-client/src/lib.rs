@@ -106,6 +106,8 @@ pub mod offline_name;
 pub mod old_world;
 pub mod osk;
 pub mod patrol;
+#[cfg(any(target_os = "android", test))]
+pub mod adaptive;
 pub mod perf_overlay;
 pub mod pick_item;
 pub mod player_sync;

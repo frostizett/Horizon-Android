@@ -469,12 +469,27 @@ impl Launcher {
             "play_requested",
             || serde_json::json!({"renderer":self.catalog.config.renderer.label(),"resolution_percent":self.catalog.config.render_scale.percent()}),
         );
-        horizon_client::android_runtime::configure_worker_limit(self.catalog.config.worker_limit);
+        let cfg = &self.catalog.config;
+        horizon_client::android_runtime::configure_performance(
+            cfg.adaptive_fps, cfg.ultra, cfg.performance_hud,
+        );
+        // Limit meshing/generation workers together. Leave scheduling across the
+        // two A75 and six A55 cores to Android (including thermal migration).
+        let workers = if cfg.ultra {
+            match cfg.worker_limit { 0 => 3, n => n.min(3) }
+        } else {
+            cfg.worker_limit
+        };
+        horizon_client::android_runtime::configure_worker_limit(workers);
         horizon_client::android_runtime::configure_cache_budget(
-            self.catalog.config.cache_budget_mib,
+            if cfg.ultra && cfg.cache_budget_mib == 0 { 128 } else { cfg.cache_budget_mib },
         );
         crate::configure_input_mode(self.catalog.config.input_host);
-        crate::device_runtime::configure(self.catalog.config.device);
+        let mut device = cfg.device;
+        if cfg.adaptive_fps != 0 {
+            device.display_hz = cfg.adaptive_fps.max(60) as u16;
+        }
+        crate::device_runtime::configure(device);
         if horizon_client::official_install::ready(&self.home) {
             if !self.launching {
                 self.launching = true;
@@ -530,6 +545,13 @@ impl Launcher {
                     .join(horizon_core::VANILLA_VERSION),
             )?;
             crate::platform::hide();
+            // The feedback loop scales the world only. Avoid applying the
+            // configured ceiling twice through ANativeWindow and world_post.
+            crate::display::set_scale(if self.catalog.config.adaptive_fps != 0 {
+                crate::display::RenderScale::default()
+            } else {
+                self.catalog.config.render_scale
+            });
             self.catalog.config.save(&self.home)?;
             self.catalog.config.apply_experimental_to_game(&self.home);
             // Migrate the earlier launcher preset once; subsequent edits belong to Key Binds.

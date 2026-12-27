@@ -2684,6 +2684,7 @@ struct Game<'a> {
     #[cfg(target_os = "android")]
     native_builds: native_builds::NativeBuilds,
     /// Meshed sections waiting for an upload budget (Horizon settings).
+    upload_centre: Option<(i32, i32)>,
     pending_uploads: Vec<((i32, i32, i32), horizon_client::mesher::SectionMesh)>,
     /// This frame's view frustum, for culling entities and block entities.
     view_frustum: Option<horizon_client::gfx::Frustum>,
@@ -16103,11 +16104,14 @@ impl Game<'_> {
                 // mesh of a waiting section replaces it, and sections of
                 // chunks no longer loaded are dropped.
                 let pending = &mut self.pending_uploads;
-                let fresh: horizon_client::fast_hash::FxHashSet<(i32, i32, i32)> =
-                    uploads.iter().map(|(k, _)| *k).collect();
+                let had_fresh = !uploads.is_empty();
+                let fresh = if pending.is_empty() {
+                    horizon_client::fast_hash::FxHashSet::default()
+                } else {
+                    uploads.iter().map(|(k, _)| *k).collect()
+                };
                 let chunks = &self.world.chunks;
                 let loaded = |k: &(i32, i32, i32)| chunks.contains_key(&(k.0, k.2));
-                let had_fresh = !fresh.is_empty();
                 let mut spent: Vec<_> = pending
                     .extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k))
                     .collect();
@@ -16119,12 +16123,14 @@ impl Game<'_> {
                     }
                 }
                 let centre = self.streaming.center;
-                if had_fresh || pending.len() <= 64 {
+                // Popping the nearest mesh preserves the sorted remainder.
+                if (had_fresh || self.upload_centre != Some(centre)) && pending.len() > 1 {
+                    self.upload_centre = Some(centre);
                     let far =
                         |k: &(i32, i32, i32)| (k.0 - centre.0).pow(2) + (k.2 - centre.1).pow(2);
                     pending.sort_unstable_by_key(|(k, _)| std::cmp::Reverse(far(k)));
                 }
-                let frame_dt = Duration::from_secs_f32((self.frame_ticks / 20.0).max(0.0));
+                let frame_dt = self.frame_graph.last_interval();
                 let interactive = self.screen != Screen::Playing
                     || self.last_input.elapsed() < Duration::from_millis(120);
                 let mut budget = horizon_client::gfx::upload_budget::UploadBudget::with_frame_state(
@@ -18220,6 +18226,20 @@ impl Game<'_> {
                             self.frame_stats.record_phases(phases);
                             #[cfg(target_os = "android")]
                             {
+                                let target = horizon_client::android_runtime::target_fps();
+                                let ceiling = self.settings.horizon.resolution_scale;
+                                let scale = if target > 0 {
+                                    let active = self.focused && !self.pause && self.title.is_none()
+                                        && self.screen == Screen::Playing && self.player.is_some();
+                                    let limit = r.world_scale_ceiling(ceiling);
+                                    let percent = self.frame_graph.adaptive.update(
+                                        target, limit, if active { ms(elapsed) } else { 0. },
+                                        ms(cpu), r.gpu_times.last().copied(),
+                                    );
+                                    r.set_world_scale(percent);
+                                    percent
+                                } else { ceiling };
+                                self.frame_graph.world_percent = scale;
                                 performance_sample = crate::performance::record(
                                     ms(elapsed),
                                     ms(cpu),
@@ -18836,6 +18856,7 @@ impl<'a> Game<'a> {
             view_frustum: None,
             entity_culler: None,
             pack_shadow_casters: (false, false),
+            upload_centre: None,
             pending_uploads: Vec::new(),
             frame_graph: Default::default(),
             extras: Default::default(),

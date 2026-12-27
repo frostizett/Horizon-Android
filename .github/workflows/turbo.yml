@@ -16,7 +16,7 @@ jobs:
       ABI: arm64-v8a
       NDK: 28.2.13676358
       TOOLS: 35.0.0
-      APK: Horizon-original-arm64.apk
+      APK: Horizon-Turbo-arm64.apk
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
@@ -41,6 +41,8 @@ jobs:
         run: |
           python3 tools/check_public_tree.py
           python3 -m unittest discover -s tests -p 'test_android*.py'
+          rustc --test --edition=2024 crates/horizon-client/src/adaptive.rs -o "$RUNNER_TEMP/adaptive"
+          "$RUNNER_TEMP/adaptive"
       - name: Generate engine tables
         run: python3 tools/android_prepare.py --tables-only --java-home "$JAVA_HOME"
       - name: Compile ARM64
@@ -59,7 +61,7 @@ jobs:
           export HORIZON_ANDROID_KEY_PASSWORD="$HORIZON_ANDROID_KEYSTORE_PASSWORD"
           keytool -genkeypair -keystore "$HORIZON_ANDROID_KEYSTORE" -alias "$HORIZON_ANDROID_KEY_ALIAS" \
             -storepass:env HORIZON_ANDROID_KEYSTORE_PASSWORD -keyalg RSA -keysize 3072 \
-            -validity 10000 -dname "CN=Horizon ARM64 Test"
+            -validity 10000 -dname "CN=Horizon Turbo ARM64"
           python3 tools/android_build.py --abi "$ABI" --public --profile release \
             --java-home "$JAVA_HOME_21_X64" --gradle "$(command -v gradle)" \
             --ndk-version "$NDK" --build-tools-version "$TOOLS"
@@ -72,7 +74,7 @@ jobs:
           sha256sum "$APK" > SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: Horizon-original-arm64
+          name: Horizon-Turbo-arm64
           path: dist/
           retention-days: 30
           if-no-files-found: error

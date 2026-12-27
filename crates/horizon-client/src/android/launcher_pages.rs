@@ -378,6 +378,9 @@ pub(super) enum Action {
     ToggleMaxFpsMode,
     ToggleZeroLatencyTouch,
     ToggleFastChunkUpload,
+    ToggleUltra,
+    CycleAdaptive,
+    TogglePerformanceHud,
     // Controls & Control Editor actions
     OpenControlEditor,
     CloseControlEditor,
@@ -6414,12 +6417,19 @@ impl Launcher {
             }
             SettingsCategory::Experimental => {
                 let c = &self.catalog.config;
-                let count = 9;
+                let count = 12;
                 let max_scroll = (count as f32 * step_y - (list_bottom - list_top)).max(0.0);
                 self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
                 self.list_view = Some([list_top, list_bottom, max_scroll]);
 
-                let active_mode_badge = if c.super_perf_mode {
+                let target = match c.adaptive_fps {
+                    30 => "30 FPS", 60 => "60 FPS", 90 => "90 FPS", _ => "Off",
+                };
+                let active_mode_badge = if c.ultra {
+                    "Ultra Performance"
+                } else if c.adaptive_fps != 0 {
+                    target
+                } else if c.super_perf_mode {
                     "Super Perf Active"
                 } else if c.battery_perf_mode {
                     "Battery Saver Active"
@@ -6429,11 +6439,26 @@ impl Launcher {
                     "Balanced Default"
                 };
 
-                let rows: [(&str, &str, SettingControl<'_>); 9] = [
+                let rows: [(&str, &str, SettingControl<'_>); 12] = [
                     (
                         "PERFORMANCE PROFILES & GPU PIPELINE",
                         "Hardware-tuned presets for Mali-G52 / Adreno GPUs and high-refresh displays",
                         SettingControl::SectionHeader(active_mode_badge, Icon::Flask),
+                    ),
+                    (
+                        "Ultra Performance",
+                        "Vulkan, up to 6 chunks, 3 workers and adaptive 90 FPS. Applies graphics settings.",
+                        SettingControl::Toggle(c.ultra, Action::ToggleUltra),
+                    ),
+                    (
+                        "Adaptive resolution",
+                        "Adjust world detail up to the selected resolution. HUD stays at screen size.",
+                        SettingControl::Button(target, Action::CycleAdaptive, true),
+                    ),
+                    (
+                        "Performance monitor",
+                        "FPS, frame time, CPU, GPU when available, memory and world scale",
+                        SettingControl::Toggle(c.performance_hud, Action::TogglePerformanceHud),
                     ),
                     (
                         "Super Performance Mode",
@@ -6842,9 +6867,37 @@ impl Launcher {
                 });
             }
             // Experimental settings mutations
+            Some(action @ (Action::ToggleUltra | Action::CycleAdaptive | Action::TogglePerformanceHud)) => {
+                let c = &mut self.catalog.config;
+                match action {
+                    Action::TogglePerformanceHud => c.performance_hud = !c.performance_hud,
+                    Action::ToggleUltra => {
+                        c.ultra = !c.ultra;
+                        if c.ultra {
+                            c.renderer = crate::catalog::RendererMode::Vulkan;
+                            c.super_perf_mode = false;
+                            c.fast_chunk_upload = false;
+                            c.device.performance_hints = true;
+                            c.adaptive_fps = 90;
+                            c.performance_hud = true;
+                        }
+                    }
+                    _ => c.adaptive_fps = match c.adaptive_fps {
+                        0 => 30, 30 => 60, 60 => 90, _ => 0,
+                    },
+                }
+                if c.adaptive_fps != 0 {
+                    c.max_fps_mode = false;
+                    c.battery_perf_mode = false;
+                }
+                c.save(&self.home)?;
+                c.apply_experimental_to_game(&self.home);
+                self.catalog.status = "Performance settings saved for next launch.".into();
+            }
             Some(Action::ToggleSuperPerf) => {
                 self.catalog.config.super_perf_mode = !self.catalog.config.super_perf_mode;
                 if self.catalog.config.super_perf_mode {
+                    self.catalog.config.ultra = false;
                     self.catalog.config.battery_perf_mode = false;
                     self.catalog.config.renderer = crate::catalog::RendererMode::Vulkan;
                 }
@@ -6863,6 +6916,8 @@ impl Launcher {
             Some(Action::ToggleBatteryPerf) => {
                 self.catalog.config.battery_perf_mode = !self.catalog.config.battery_perf_mode;
                 if self.catalog.config.battery_perf_mode {
+                    self.catalog.config.ultra = false;
+                    self.catalog.config.adaptive_fps = 0;
                     self.catalog.config.super_perf_mode = false;
                     self.catalog.config.max_fps_mode = false;
                     self.catalog.config.device.display_hz = 60;
@@ -6885,6 +6940,7 @@ impl Launcher {
             Some(Action::ToggleMaxFpsMode) => {
                 self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                 if self.catalog.config.max_fps_mode {
+                    self.catalog.config.adaptive_fps = 0;
                     self.catalog.config.battery_perf_mode = false;
                     if self.catalog.config.device.display_hz < 120 {
                         self.catalog.config.device.display_hz = 120;

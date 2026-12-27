@@ -13,16 +13,48 @@ const HISTORY: usize = 160;
 pub struct FrameGraph {
     /// Frame, CPU and GPU milliseconds of recent frames, oldest first.
     frames: VecDeque<(f32, f32, f32)>,
+    #[cfg(target_os = "android")]
+    pub adaptive: crate::adaptive::Controller,
+    #[cfg(target_os = "android")]
+    pub world_percent: u32,
+    #[cfg(target_os = "android")]
+    pub rss_mib: Option<u64>,
+    #[cfg(target_os = "android")]
+    last_memory: Option<std::time::Instant>,
 }
 impl FrameGraph {
     pub fn record(&mut self, frame_ms: f32, cpu_ms: f32, gpu_ms: Option<f32>) {
+        #[cfg(target_os = "android")]
+        if self.last_memory.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            self.last_memory = Some(std::time::Instant::now());
+            self.rss_mib = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|line| {
+                        let kb = line.strip_prefix("VmRSS:")?.split_whitespace().next()?;
+                        Some(kb.parse::<u64>().ok()? / 1024)
+                    })
+                });
+        }
         let gpu = gpu_ms.unwrap_or_else(|| self.frames.back().map_or(0.0, |f| f.2));
         if self.frames.len() == HISTORY {
             self.frames.pop_front();
         }
         self.frames.push_back((frame_ms, cpu_ms, gpu));
     }
+    pub fn last_interval(&self) -> std::time::Duration {
+        self.frames
+            .back()
+            .map(|f| std::time::Duration::from_secs_f32(f.0 * 0.001))
+            .unwrap_or_default()
+    }
     pub fn draw(&self, mode: Overlay, batch: &mut HudBatch, atlas: &HudAtlas) {
+        #[cfg(target_os = "android")]
+        let mode = if mode == Overlay::Off && crate::android_runtime::monitor() {
+            Overlay::Fps
+        } else {
+            mode
+        };
         if mode == Overlay::Off || self.frames.is_empty() {
             return;
         }
@@ -33,7 +65,16 @@ impl FrameGraph {
         let lines = [
             format!("{:.0} fps", 1000.0 / frame.max(0.001)),
             format!("frame {frame:.1} ms  max {worst:.1}"),
-            format!("cpu {cpu:.1}  gpu {gpu:.1} ms"),
+            if gpu > 0.0 {
+                format!("cpu {cpu:.1}  gpu {gpu:.1} ms")
+            } else {
+                format!("cpu {cpu:.1} ms  gpu --")
+            },
+            #[cfg(target_os = "android")]
+            match self.rss_mib {
+                Some(rss) => format!("RSS {rss} MiB   {}%", self.world_percent),
+                None => format!("RSS --   {}%", self.world_percent),
+            },
         ];
         let width = 120.0f32.max(
             lines

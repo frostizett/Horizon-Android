@@ -14,6 +14,7 @@ use glam::{DMat4, DVec3, Mat4, Vec2};
 const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 struct WorldTarget {
+    transient: bool,
     size: [u32; 2],
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
@@ -316,6 +317,7 @@ impl Post {
         device: &wgpu::Device,
         window: [u32; 2],
         always: bool,
+        transient: bool,
     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
         self.pack_active = always;
         if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
@@ -324,11 +326,12 @@ impl Post {
         }
         let (size, output) = self.sizes(window);
         let history_size = self.taa_on.then_some(output);
-        if self
-            .target
-            .as_ref()
-            .is_none_or(|t| t.size != size || t.taa.as_ref().map(|h| h.size) != history_size)
-        {
+        let transient = transient && history_size.is_none() && !always;
+        if self.target.as_ref().is_none_or(|t| {
+            t.transient != transient
+                || t.size != size
+                || t.taa.as_ref().map(|h| h.size) != history_size
+        }) {
             let make_tex = |label, size: [u32; 2], format, usage| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -357,7 +360,12 @@ impl Post {
                 "Scaled world depth",
                 size,
                 wgpu::TextureFormat::Depth32Float,
-                sampled | wgpu::TextureUsages::COPY_SRC,
+                if transient {
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+                } else {
+                    sampled
+                },
             )
             .create_view(&Default::default());
             let group = self.bind(device, &color);
@@ -406,6 +414,7 @@ impl Post {
             // New textures: no history yet.
             self.taa_this_frame.jitter[2] = 1.0;
             self.target = Some(WorldTarget {
+                transient,
                 size,
                 color,
                 depth,

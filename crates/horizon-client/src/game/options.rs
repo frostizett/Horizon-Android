@@ -616,7 +616,9 @@ impl Game<'_> {
             has_overlay: false,
         };
         #[cfg(target_os = "android")]
-        let limit = if !self.settings.vsync || self.settings.max_fps >= 260 {
+        let limit = if horizon_client::android_runtime::target_fps() > 0 {
+            framerate_limit(horizon_client::android_runtime::target_fps() as i32, context)
+        } else if !self.settings.vsync || self.settings.max_fps >= 260 {
             self.settings.max_fps.max(260) as i32
         } else {
             framerate_limit(self.settings.max_fps as i32, context)
@@ -641,7 +643,8 @@ impl Game<'_> {
             return;
         }
         #[cfg(target_os = "android")]
-        if (!self.settings.vsync || self.settings.max_fps >= 260)
+        if horizon_client::android_runtime::target_fps() == 0
+            && (!self.settings.vsync || self.settings.max_fps >= 260)
             && !self.settings.horizon.battery
         {
             return;

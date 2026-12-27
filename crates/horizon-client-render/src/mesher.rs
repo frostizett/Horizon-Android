@@ -814,13 +814,11 @@ impl Padded {
     }
     fn fill(&mut self, region: &[[Option<&Chunk>; 3]; 3], sy: i32, own: &mut [u32; 4096]) {
         self.blocks.resize(P * P * P, 0);
-        self.blocks.fill(0);
         self.light.resize(P * P * P, 0);
         let (blocks, light) = (&mut self.blocks, &mut self.light);
         let base_y = region[1][1].map_or(MIN_Y, Chunk::min_y) + sy * 16;
         // The section itself is unpacked in one pass; the border cells of the
         // neighbouring sections are read one by one.
-        own.fill(0);
         let center = region[1][1].map(|c| &c.sections[sy as usize]);
         if let Some(section) = center {
             section.unpack(own);
@@ -828,17 +826,25 @@ impl Padded {
         for y in -B..16 + B {
             let wy = base_y + y;
             for z in -B..16 + B {
-                for x in -B..16 + B {
-                    let chunk = region[((z + 16) >> 4) as usize][((x + 16) >> 4) as usize];
+                // Each destination is written exactly once. Contiguous 16-wide
+                // rows can be vectorised on AArch64 without unsafe pointer casts.
+                let middle = center.filter(|_| (0..16).contains(&y) && (0..16).contains(&z));
+                if let Some(section) = middle {
+                    let i = pi(0, y, z);
+                    let src = ((y << 8) | (z << 4)) as usize;
+                    blocks[i..i+16].copy_from_slice(&own[src..src+16]);
+                    match &section.light {
+                        crate::chunk::Light::Full(values) =>
+                            light[i..i+16].copy_from_slice(&values[src..src+16]),
+                        crate::chunk::Light::Uniform(v) => light[i..i+16].fill(*v),
+                    }
+                }
+                let row = &region[((z + 16) >> 4) as usize];
+                let end = if middle.is_some() { 0 } else { 16 };
+                for x in (-B..end).chain(16..16 + B) {
                     let i = pi(x, y, z);
-                    if let Some(c) = chunk {
-                        blocks[i] =
-                            if (0..16).contains(&x) && (0..16).contains(&y) && (0..16).contains(&z)
-                            {
-                                own[(y << 8 | z << 4 | x) as usize]
-                            } else {
-                                c.get(x & 15, wy, z & 15)
-                            };
+                    if let Some(c) = row[((x + 16) >> 4) as usize] {
+                        blocks[i] = c.get(x & 15, wy, z & 15);
                         light[i] = c.light(x & 15, wy, z & 15);
                     } else if let Some(c) = region[1][1] {
                         // A neighbour not loaded continues this chunk's edge
@@ -850,6 +856,7 @@ impl Padded {
                         blocks[i] = c.get(ex, wy, ez);
                         light[i] = c.light(ex, wy, ez);
                     } else {
+                        blocks[i] = 0;
                         light[i] = 0xF0;
                     }
                 }

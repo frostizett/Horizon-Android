@@ -13,6 +13,31 @@ pub fn configure_cache_dir(path: std::path::PathBuf) {
 pub(crate) fn cache_dir() -> Option<&'static std::path::Path> {
     CACHE_DIR.get().map(std::path::PathBuf::as_path)
 }
+static TARGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ULTRA: AtomicBool = AtomicBool::new(false);
+static MONITOR: AtomicBool = AtomicBool::new(false);
+
+pub fn configure_performance(fps: u32, ultra: bool, monitor: bool) {
+    TARGET.store(
+        match fps {
+            30 | 60 | 90 => fps,
+            _ => 0,
+        },
+        Ordering::Relaxed,
+    );
+    ULTRA.store(ultra, Ordering::Relaxed);
+    MONITOR.store(monitor, Ordering::Relaxed);
+}
+pub fn target_fps() -> u32 {
+    TARGET.load(Ordering::Relaxed)
+}
+pub fn ultra() -> bool {
+    ULTRA.load(Ordering::Relaxed)
+}
+pub fn monitor() -> bool {
+    MONITOR.load(Ordering::Relaxed)
+}
+
 static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
     std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
 static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =

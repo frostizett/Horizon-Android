@@ -147,6 +147,11 @@ fn sprite(tiled: vec2<f32>, layer: u32) -> vec4<f32> {
     let du = dpdx(tiled);
     let dv = dpdy(tiled);
     let uv = tile_uv(tiled);
+    // Ultra on Mali: use the sampler for reconstruction and mip selection.
+    // Unwrapped gradients keep derivatives continuous across tiled faces.
+    if TERRAIN_FILTERING == 4u {
+        return sprite_grad(uv, layer, du, dv);
+    }
     let pixel = vec2(1.0 / globals.filtering.y);
     if TERRAIN_FILTERING == 0u {
         return sample_nearest(uv, layer, pixel, du, dv, vec2(0.0));

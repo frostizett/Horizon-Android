@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = "1.0.1";
-pub const REPO: &str = "GoyDevv/Horizon-Android";
+pub const REPO: &str = "frostizett/Horizon-Android";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseInfo {
@@ -79,12 +79,15 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
 /// Fetches the latest release from the repository and parses release metadata.
 pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = ureq::get(&url)
+    let resp = match ureq::get(&url)
         .set("User-Agent", &format!("Horizon-Android/{CURRENT_VERSION}"))
         .set("Accept", "application/vnd.github.v3+json")
         .timeout(std::time::Duration::from_secs(12))
-        .call()
-        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
+        .call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(e) => return Err(format!("Could not reach GitHub Releases: {e}")),
+        };
 
     let val: Value = resp
         .into_json()
@@ -110,7 +113,7 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
     if let Some(assets) = val["assets"].as_array() {
         for asset in assets {
             let a_name = asset["name"].as_str().unwrap_or("");
-            if a_name.ends_with(".apk") {
+            if a_name == "Horizon-Turbo-arm64.apk" {
                 asset_name = a_name.to_owned();
                 download_url = asset["browser_download_url"].as_str().map(str::to_owned);
                 size_bytes = asset["size"].as_u64().unwrap_or(0);
@@ -119,6 +122,7 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
         }
     }
 
+    if download_url.is_none() { return Ok(None); }
     Ok(Some(ReleaseInfo {
         version: remote_ver.to_owned(),
         tag_name: tag,
