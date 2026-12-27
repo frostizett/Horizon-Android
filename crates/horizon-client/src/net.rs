@@ -1163,6 +1163,23 @@ fn continues_after_failed_join(lan: bool, signed_in: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// Simulate a server with hidden status. Consume the separate probe
+    /// socket before the test server starts reading a login handshake.
+    fn accept_after_status(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        let (probe, _) = listener.accept().unwrap();
+        probe.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut probe = Connection::from_stream(probe).unwrap();
+        let (id, body) = probe.recv().unwrap();
+        let handshake::Serverbound::Intention(status) =
+            handshake::Serverbound::decode(id, &body).unwrap()
+        else {
+            panic!("no status")
+        };
+        assert_eq!(status.intent, handshake::STATUS);
+        drop(probe);
+        listener.accept().unwrap().0
+    }
+
     #[test]
     fn direct_login_keeps_the_hostname_in_the_handshake() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1175,18 +1192,7 @@ mod tests {
             Arc::new(Language::new()),
             PathBuf::new(),
         );
-        // The separate status socket may be closed by a server that hides its version.
-        let (probe, _) = listener.accept().unwrap();
-        let mut probe = Connection::from_stream(probe).unwrap();
-        let (id, body) = probe.recv().unwrap();
-        let handshake::Serverbound::Intention(status) =
-            handshake::Serverbound::decode(id, &body).unwrap()
-        else {
-            panic!("no status")
-        };
-        assert_eq!(status.intent, handshake::STATUS);
-        drop(probe);
-        let (stream, _) = listener.accept().unwrap();
+        let stream = accept_after_status(&listener);
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1622,7 +1628,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let worker = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
+                let stream = accept_after_status(&listener);
                 // Generous: a debug build's key generation on a busy CI runner takes seconds. A pass
                 // never waits for these.
                 stream
