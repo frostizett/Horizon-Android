@@ -52,33 +52,17 @@ def parallel_download(files):
             pass
 
 
-def download_game(version, directory):
+def download_game(version, directory, tables_only=False):
     pins = json.loads((ROOT / 'research-lock.json').read_text())['minecraft']
     if version != pins['version']:
         raise ValueError(f"This engine implements {pins['version']}; {version} is unsupported")
-    entry = next((v for v in fetch_json(MANIFEST)['versions'] if v['id'] == version), None)
-    if entry is None:
-        raise ValueError(f"Mojang does not list Minecraft {version}")
-    # Mojang metadata may be republished: lab.download checks the catalog SHA-1,
-    # and client/server jar hashes are checked against the engine pins below.
+    # Library versions in Mojang's current catalogue can differ from the
+    # manifest horizon-prepare actually imports. Use one pin for both steps.
     versions = directory / 'versions' / version
     manifest_path = versions / f'{version}.json'
-    lab.download(entry['url'], manifest_path, entry['sha1'])
-    # Seed the engine-pinned manifest so horizon-prepare always has an accepted version file
-    # even when upstream Mojang metadata is republished.
-    pinned_manifest = pins.get('manifest_sha1')
-    if pinned_manifest:
-        destination = ROOT / '.local/minecraft' / version / 'manifest.json'
-        if not destination.is_file():
-            try:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                lab.download(
-                    f"https://piston-meta.mojang.com/v1/packages/{pinned_manifest}/{version}.json",
-                    destination,
-                    pinned_manifest,
-                )
-            except Exception:
-                pass
+    digest = pins['manifest_sha1']
+    lab.download(f'https://piston-meta.mojang.com/v1/packages/{digest}/{version}.json',
+                 manifest_path, digest)
     manifest = json.loads(manifest_path.read_text())
     files = []
     for side in ['client', 'server']:
@@ -88,14 +72,15 @@ def download_game(version, directory):
         files.append((artifact['url'], versions / f'{version}{"-server" if side == "server" else ""}.jar', artifact['sha1']))
     for artifact in lab.client_library_artifacts(manifest):
         files.append((artifact['url'], relative(directory / 'libraries', artifact['path']), artifact['sha1']))
-    index = manifest['assetIndex']
-    index_path = relative(directory / 'assets/indexes', f"{index['id']}.json")
-    lab.download(index['url'], index_path, index['sha1'])
-    objects = json.loads(index_path.read_text())['objects']
-    for value in objects.values():
-        checksum = value['hash']
-        name = f'{checksum[:2]}/{checksum}'
-        files.append((f'https://resources.download.minecraft.net/{name}', directory / 'assets/objects' / name, checksum))
+    if not tables_only:
+        index = manifest['assetIndex']
+        index_path = relative(directory / 'assets/indexes', f"{index['id']}.json")
+        lab.download(index['url'], index_path, index['sha1'])
+        objects = json.loads(index_path.read_text())['objects']
+        for value in objects.values():
+            checksum = value['hash']
+            name = f'{checksum[:2]}/{checksum}'
+            files.append((f'https://resources.download.minecraft.net/{name}', directory / 'assets/objects' / name, checksum))
     print(f'Downloading Minecraft {version}: {len(files)} verified files', flush=True)
     parallel_download(files)
     return manifest, versions / f'{version}-server.jar'
@@ -133,6 +118,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', default=lab.pinned_version())
     parser.add_argument('--java-home', type=Path)
+    parser.add_argument('--tables-only', action='store_true',
+                        help='Prepare public APK tables without downloading asset objects or creating a private ZIP')
     parser.add_argument('--bundle-only', action='store_true', help='Package already prepared resources without downloading or exporting again')
     args = parser.parse_args()
     private = ROOT / '.local/android'
@@ -140,17 +127,18 @@ def main():
         package_resources(args.version, private)
         return
     minecraft = private / 'minecraft'
-    manifest, server = download_game(args.version, minecraft)
+    manifest, server = download_game(args.version, minecraft, args.tables_only)
     java_home = args.java_home or download_jdk(manifest, private / 'jdk')
     environment = dict(os.environ, JAVA_HOME=str(java_home.resolve()))
     isolated = Path(tempfile.mkdtemp(prefix='prepare-', dir=private))
     for key in ['HORIZON_HOME', 'HORIZON_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME']:
         environment[key] = str(isolated / key.lower())
     environment.update(HORIZON_LAUNCHER_NO_SELF_UPDATE='1', HORIZON_NO_AUDIO='1')
-    subprocess.run(['cargo', 'run', '-p', 'horizon-prepare', '--', '--root', str(ROOT), '--prepare',
+    subprocess.run(['cargo', 'run', '--locked', '-p', 'horizon-prepare', '--', '--root', str(ROOT), '--prepare',
                     '--minecraft-dir', str(minecraft), '--server-jar', str(server)],
                    cwd=ROOT, env=environment, check=True)
-    package_resources(args.version, private)
+    if not args.tables_only:
+        package_resources(args.version, private)
 
 
 def package_resources(version, private):
