@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-pub const CURRENT_VERSION: &str = "1.0.1";
+pub const CURRENT_VERSION: &str = "1.0.2";
 pub const REPO: &str = "frostizett/Horizon-Android";
 
 #[derive(Clone, Debug, PartialEq)]

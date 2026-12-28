@@ -83,6 +83,10 @@ pub fn startup_root(
 ) -> std::io::Result<PathBuf> {
     let all = packs::discover(vanilla, &packs_dir());
     let mut enabled = packs::enabled(&all, selected);
+    #[cfg(target_os = "android")]
+    if let Some(pack) = horizon_client::official_install::versions::active_pack() {
+        enabled.insert(0, pack);
+    }
     enabled.extend_from_slice(server);
     packs::resource_root(vanilla, &enabled, &cache_dir())
 }

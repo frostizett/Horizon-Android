@@ -11,6 +11,10 @@ mod login;
 mod pages;
 #[path = "wardrobe.rs"]
 mod wardrobe;
+use horizon_client::official_install::{
+    InstallProgress,
+    versions::{self, Release},
+};
 use horizon_client::{
     Result,
     gfx::Renderer,
@@ -46,7 +50,7 @@ pub(super) struct Launcher {
     cursor: (f64, f64),
     mouse_down: bool,
     feedback: Option<(pages::Action, Instant)>,
-    install: Arc<Mutex<horizon_client::official_install::InstallProgress>>,
+    install: Arc<Mutex<(Release, InstallProgress)>>,
     install_paused: Arc<std::sync::atomic::AtomicBool>,
     install_cancelled: Arc<std::sync::atomic::AtomicBool>,
     install_transfer: crate::catalog::TransferTracker,
@@ -234,7 +238,7 @@ impl Launcher {
             cursor: (0.0, 0.0),
             mouse_down: false,
             feedback: None,
-            install: Arc::default(),
+            install: Arc::new(Mutex::new((versions::NATIVE, InstallProgress::default()))),
             install_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_transfer: Default::default(),
@@ -275,6 +279,7 @@ impl Launcher {
         crate::performance::stop();
         let _ = crate::platform::capture_mouse(false);
         crate::platform::hide();
+        versions::deactivate();
         horizon_client::auth::clear_current();
         self.session_ready = false;
         self.prepared_session = None;
@@ -319,6 +324,9 @@ impl Launcher {
     }
     fn fail(&mut self, error: impl std::fmt::Display) {
         log::error!("{error}");
+        if self.game.is_none() {
+            versions::deactivate();
+        }
         self.launching = false;
         self.launch_pending_tick = false;
         crate::diagnostics::record_error(&error.to_string());
@@ -490,11 +498,12 @@ impl Launcher {
             device.display_hz = cfg.adaptive_fps.max(60) as u16;
         }
         crate::device_runtime::configure(device);
-        if horizon_client::official_install::ready(&self.home) {
+        let release = self.selected_version();
+        if release.ready(&self.home) {
             if !self.launching {
                 self.launching = true;
                 self.error = None;
-                self.catalog.status = "Launching Minecraft 26.3...".into();
+                self.catalog.status = format!("Запуск Minecraft {}…", release.id);
                 let game_home = self.catalog.config.game_home(&self.home);
                 if !self.session_ready && crate::account::Accounts::load().selected().is_some() {
                     let id = self.catalog.config.microsoft_client_id.clone();
@@ -620,6 +629,7 @@ impl Launcher {
                 }
             };
 
+            versions::activate(&self.home, release)?;
             self.audio = None;
             self.error = None;
             let _ = std::fs::remove_file(self.home.join("android-error.txt"));
@@ -658,6 +668,7 @@ impl Launcher {
             let game = match crate::game_launch::start(request) {
                 Ok(game) => game,
                 Err(error) => {
+                    versions::deactivate();
                     crate::document_store::set_game_active(false);
                     crate::performance::stop();
                     return Err(error);
@@ -671,49 +682,63 @@ impl Launcher {
             self.game = Some(game);
             self.game.as_mut().unwrap().resumed(events);
         } else {
-            if !self.home.join("engine-data.zip").is_file() {
-                return Err(
-                    "This APK is missing its engine data. Install a complete build.".into(),
-                );
-            }
-            self.error = None;
-            *self
-                .install
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
-            self.install_paused
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.install_cancelled
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.install_transfer.reset();
-            let home = self.home.clone();
-            let install = self.install.clone();
-            let paused = self.install_paused.clone();
-            let cancelled = self.install_cancelled.clone();
-            let (sender, receiver) = mpsc::channel();
-            self.worker = Some(receiver);
-            std::thread::spawn(move || {
-                let result =
-                    horizon_client::official_install::install_with_progress(&home, |update| {
-                        while paused.load(std::sync::atomic::Ordering::Relaxed)
-                            && !cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        let mut current = install
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let done = if current.stage == update.stage {
-                            current.done.max(update.done)
-                        } else {
-                            update.done
-                        };
-                        *current =
-                            horizon_client::official_install::InstallProgress { done, ..update };
-                    });
-                let _ = sender.send(result.map_err(|e| e.to_string()));
-            });
+            self.launching = false;
+            self.catalog.status = format!("Сначала скачайте Minecraft {}", release.id);
         }
+        Ok(())
+    }
+
+    fn selected_version(&self) -> Release {
+        Release::lookup(&self.catalog.config.game_version)
+    }
+
+    fn download_game(&mut self) -> Result<()> {
+        let target = self.selected_version();
+        if self.worker.is_some() || self.launching || target.ready(&self.home) {
+            return Ok(());
+        }
+        if !self.home.join("engine-data.zip").is_file() {
+            return Err("This APK is missing its engine data. Install a complete build.".into());
+        }
+        self.error = None;
+        self.catalog.status.clear();
+        *self.install.lock().unwrap_or_else(|e| e.into_inner()) =
+            (target, InstallProgress::default());
+        self.install_paused
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.install_cancelled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.install_transfer.reset();
+        let home = self.home.clone();
+        let install = self.install.clone();
+        let paused = self.install_paused.clone();
+        let cancelled = self.install_cancelled.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.worker = Some(receiver);
+        std::thread::spawn(move || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let result = versions::prepare(
+                &home,
+                target,
+                |release, mut update| {
+                    let mut current = install.lock().unwrap_or_else(|e| e.into_inner());
+                    if current.0 == release && current.1.stage == update.stage {
+                        update.done = current.1.done.max(update.done);
+                    }
+                    *current = (release, update);
+                },
+                || {
+                    while paused.load(Relaxed) && !cancelled.load(Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if cancelled.load(Relaxed) {
+                        return Err("Загрузка отменена".into());
+                    }
+                    Ok(())
+                },
+            );
+            let _ = sender.send(result.map_err(|e| e.to_string()));
+        });
         Ok(())
     }
 }
@@ -890,15 +915,31 @@ impl ApplicationHandler for Launcher {
             crate::display::set_scale(crate::display::RenderScale::default());
             self.fail(error);
         }
-        if let Some(result) = self.worker.as_ref().and_then(|w| w.try_recv().ok()) {
+        if let Some(result) = self.worker.as_ref().and_then(|w| match w.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Установка прервана. Повторите загрузку.".into()))
+            }
+        }) {
             self.worker = None;
-            if let Err(error) = result {
+            if self
+                .install_cancelled
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.catalog.status = "Загрузка отменена. Готовые файлы сохранены.".into();
+            } else if let Err(error) = result {
                 let message = error.to_string();
                 if message.contains("Dns Failed") || message.contains("lookup address") {
-                    self.fail("Minecraft download interrupted: DNS could not resolve the download host. Check your connection, VPN or Private DNS, then retry Download. Completed files are kept.");
+                    self.fail("Сервер загрузки недоступен. Проверьте интернет и DNS, затем повторите загрузку.");
                 } else {
                     self.fail(error);
                 }
+            } else {
+                self.catalog.status = format!(
+                    "Версия {} установлена. Нажмите «Играть».",
+                    self.selected_version().id
+                );
             }
         }
         if let Some(tc) = &mut self.control_editor

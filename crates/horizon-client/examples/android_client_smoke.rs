@@ -35,5 +35,11 @@ mod item_sync;
 #[path = "../src/net.rs"]
 mod net;
 #[cfg(test)]
+#[path = "../src/official_install.rs"]
+mod official_install;
+#[cfg(test)]
+#[path = "../src/resource_install.rs"]
+mod resource_install;
+#[cfg(test)]
 #[path = "../src/ui_theme.rs"]
 mod ui_theme;

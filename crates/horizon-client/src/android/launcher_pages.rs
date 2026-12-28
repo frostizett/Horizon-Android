@@ -266,6 +266,9 @@ pub(super) enum Action {
     Page(Page),
     SettingsCat(SettingsCategory),
     Play,
+    GameVersion,
+    SelectVersion(Release),
+    DownloadGame,
     PauseInstall,
     CancelInstall,
     PauseCatalogDownload,
@@ -905,7 +908,11 @@ fn draw_my3_progress_view(
         my3_accent(),
     );
 
-    let pct_str = format!("{:.0}%", clamped * 100.0);
+    let pct_str = if matches!(pause_action, Action::PauseInstall) && subtitle_right.is_empty() {
+        format!("{}/{}", step_index + 1, steps.len())
+    } else {
+        format!("{:.0}%", clamped * 100.0)
+    };
     let pct_pill_w = (ui.measure(Face::SemiBold, 13.0, &pct_str) + 20.0).max(54.0);
     let pct_pill_x = inner_x + inner_w - pct_pill_w;
     ui.rounded(pct_pill_x, head_y, pct_pill_w, 26.0, 7.0, my3_accent());
@@ -939,8 +946,10 @@ fn draw_my3_progress_view(
         &title_fitted,
     );
 
+    let game_install = matches!(pause_action, Action::PauseInstall);
     let step_badge = format!(
-        "Step {} of {}",
+        "{} {} / {}",
+        if game_install { "Шаг" } else { "Step" },
         (step_index + 1).min(steps.len().max(1)),
         steps.len().max(1)
     );
@@ -984,7 +993,15 @@ fn draw_my3_progress_view(
     // 2. Material 2026 (M3 Expressive) Wavy Linear Progress Indicator & Morphing Spinner
     let bar_y = head_y + 56.0;
     let bar_h = 14.0;
-    ui.m3_wavy_progress(inner_x, bar_y, inner_w, bar_h, clamped, shimmer_phase, paused);
+    ui.m3_wavy_progress(
+        inner_x,
+        bar_y,
+        inner_w,
+        bar_h,
+        clamped,
+        shimmer_phase,
+        paused,
+    );
     if !paused {
         ui.m3_wavy_circular_spinner(pct_pill_x - 16.0, head_y + 13.0, 8.5, shimmer_phase);
     }
@@ -1001,10 +1018,18 @@ fn draw_my3_progress_view(
         14.0,
         my3_accent(),
     );
-    let metrics_line = format!("{speed_label}  •  {eta_label}");
+    let metrics_line = if speed_label.is_empty() && eta_label.is_empty() {
+        String::new()
+    } else {
+        format!("{speed_label}  •  {eta_label}")
+    };
     let metrics_w = ui.measure(Face::Medium, 12.0, &metrics_line);
     let stage_line = if paused {
-        format!("Paused • {stage_text}")
+        if game_install {
+            format!("Пауза • {stage_text}")
+        } else {
+            format!("Paused • {stage_text}")
+        }
     } else {
         stage_text.to_owned()
     };
@@ -1117,7 +1142,12 @@ fn draw_my3_progress_view(
         pause_rect[0] + 34.0,
         pause_rect[1] + 9.0,
         my3_text(),
-        if paused { "Resume" } else { "Pause" },
+        match (game_install, paused) {
+            (true, true) => "Далее",
+            (true, false) => "Пауза",
+            (false, true) => "Resume",
+            (false, false) => "Pause",
+        },
     );
     targets.push((pause_rect, pause_action));
 
@@ -1144,7 +1174,7 @@ fn draw_my3_progress_view(
         cancel_rect[0] + 34.0,
         cancel_rect[1] + 9.0,
         my3_text(),
-        "Cancel",
+        if game_install { "Отмена" } else { "Cancel" },
     );
     targets.push((cancel_rect, cancel_action));
 }
@@ -1495,47 +1525,60 @@ impl Launcher {
             );
         } else if page == Page::Play {
             use horizon_client::official_install::InstallStage;
-            let installed = horizon_client::official_install::ready(&self.home);
-            let installing = self.worker.is_some();
-            let progress = *self
-                .install
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if installing {
-                let current = InstallStage::ALL
-                    .iter()
-                    .position(|s| *s == progress.stage)
-                    .unwrap_or(0);
+            let selected = self.selected_version();
+            let installed = selected.ready(&self.home);
+            if self.worker.is_some() {
+                let (part, progress) = *self.install.lock().unwrap_or_else(|e| e.into_inner());
+                let shared = part == versions::NATIVE;
+                let steps: &[&str] = if shared {
+                    &[
+                        "Версия",
+                        "Файлы",
+                        "Распаковка",
+                        "Миры",
+                        "Управление",
+                        "Готово",
+                    ]
+                } else {
+                    &["Версия", "Файлы", "Проверка", "Готово"]
+                };
+                let (current, stage_text) = match progress.stage {
+                    InstallStage::Metadata => (0, "Каталог Mojang"),
+                    InstallStage::Download if shared => (1, "Общие ресурсы Horizon"),
+                    InstallStage::Download => (1, "Клиент и индекс ресурсов"),
+                    InstallStage::Extract if shared => (2, "Распаковка ресурсов"),
+                    InstallStage::Extract => (2, "Проверка клиента и протокола"),
+                    InstallStage::WorldData => (3, "Подготовка миров"),
+                    InstallStage::Controls => (4, "Настройка управления"),
+                    InstallStage::Finalize => (steps.len() - 1, "Сохранение файлов"),
+                };
+                let paused = self.install_paused.load(Ordering::Relaxed);
+                let stopping = self.install_cancelled.load(Ordering::Relaxed);
                 let fraction = if progress.total > 0 {
                     progress.done as f32 / progress.total as f32
+                } else if current > 1 {
+                    1.0
                 } else {
                     0.0
                 };
-                let overall = ((current as f32 + fraction.clamp(0.0, 1.0)) / 6.0).clamp(0.02, 1.0);
-                self.anim.progress_smooth += (overall - self.anim.progress_smooth) * 0.25;
-                let smooth_overall = self.anim.progress_smooth.clamp(0.02, 1.0);
-                let (done_mib, total_mib) =
+                let (volume, speed, eta) =
                     if progress.stage == InstallStage::Download && progress.total > 0 {
+                        let done = progress.done as f64 / 1_048_576.0;
+                        let total = progress.total as f64 / 1_048_576.0;
+                        self.install_transfer.observe(done, paused);
                         (
-                            progress.done as f64 / 1_048_576.0,
-                            progress.total as f64 / 1_048_576.0,
+                            format!("{done:.1} / {total:.1} МиБ"),
+                            self.install_transfer.speed_label(),
+                            self.install_transfer.eta_label(done, total),
                         )
                     } else {
-                        (55.3 * f64::from(overall), 55.3)
+                        self.install_transfer.reset();
+                        (String::new(), String::new(), String::new())
                     };
-                let paused = self.install_paused.load(Ordering::Relaxed);
-                self.install_transfer.observe(done_mib, paused);
-                let sub_left = format!(
-                    "Minecraft 26.3 • Profile {}",
-                    self.catalog.config.profile + 1
-                );
-                let sub_right = format!(
-                    "{done_mib:.1} / {total_mib:.1} MiB ({:.0}%)",
-                    overall * 100.0
-                );
-                let stage_text = match progress.stage {
-                    InstallStage::Download => "Downloading Java Edition 26.3 client.jar",
-                    other => other.label(),
+                let title = if shared && selected != versions::NATIVE {
+                    format!("Общая база для {}", selected.id)
+                } else {
+                    format!("Minecraft {}", selected.id)
                 };
                 draw_my3_progress_view(
                     &mut ui,
@@ -1543,23 +1586,24 @@ impl Launcher {
                     content_x,
                     content_w,
                     h,
-                    "Getting your game ready",
-                    &sub_left,
-                    &sub_right,
-                    &self.install_transfer.speed_label(),
-                    &self.install_transfer.eta_label(done_mib, total_mib),
+                    &title,
+                    if shared {
+                        "Horizon 26.3"
+                    } else {
+                        "Java Edition"
+                    },
+                    &volume,
+                    &speed,
+                    &eta,
                     current,
-                    &[
-                        "Manifest",
-                        "Metadata",
-                        "Client JAR",
-                        "Verify",
-                        "Extract",
-                        "Ready",
-                    ],
-                    smooth_overall,
+                    steps,
+                    fraction,
                     self.anim.shimmer_phase,
-                    stage_text,
+                    if stopping {
+                        "Отмена загрузки…"
+                    } else {
+                        stage_text
+                    },
                     paused,
                     Action::PauseInstall,
                     Action::CancelInstall,
@@ -1580,122 +1624,95 @@ impl Launcher {
                 let bento_y = card_y + hero_h + 10.0;
                 let bento_h = (total_avail_h - hero_h - 10.0).max(108.0);
 
-                // 1. Jetpack Compose Material You Hero Banner Card (`ElevatedCard`) with integrated Split Button CTA
+                // Keep selection, download and launch separate. The inactive button
+                // has no touch or controller target, including during account preparation.
                 ui.m3_tonal_card(content_x, card_y, content_w, hero_h, 18.0, true);
-                ui.rounded(
-                    content_x + 16.0,
-                    card_y + 14.0,
-                    46.0,
-                    46.0,
-                    14.0,
-                    my3_accent_soft(),
-                );
-                ui.icon(
-                    Icon::HorizonLogo,
-                    content_x + 28.0,
-                    card_y + 26.0,
-                    22.0,
-                    my3_accent(),
-                );
-
-                // Primary Play Split Button integrated inside the top-right of the Hero Banner Card
-                let is_launching = self.launching || self.session_worker.is_some();
-                let split_total_w = if compact {
-                    (content_w * 0.48).clamp(176.0, 240.0)
+                let pad = if compact { 8.0 } else { 14.0 };
+                let gap = if compact { 5.0 } else { 10.0 };
+                let row_w = content_w - pad * 2.0 - gap * 2.0;
+                let version_w = row_w * 0.40;
+                let action_w = (row_w - version_w) / 2.0;
+                let x = content_x + pad;
+                let y = card_y + 10.0;
+                let row_h = (hero_h - 50.0).clamp(44.0, 60.0);
+                let picker = [x, y, version_w, row_h];
+                ui.rounded(x, y, version_w, row_h, 12.0, my3_surface_high());
+                ui.border(x, y, version_w, row_h, 12.0, my3_accent());
+                let inset = if version_w < 110.0 { 4.0 } else { 10.0 };
+                let arrow = if version_w < 84.0 { 0.0 } else { 18.0 };
+                let label_w = version_w - 2.0 * inset - arrow;
+                let label = if version_w < 125.0 {
+                    selected.id.to_owned()
                 } else {
-                    (content_w * 0.44).clamp(248.0, 316.0)
+                    format!("Версия {}", selected.id)
                 };
-                let split_x = content_x + content_w - split_total_w - 16.0;
-                let split_y = card_y + 14.0;
-                let split_h = 44.0;
-
-                if is_launching && installed {
-                    ui.rounded(split_x, split_y, split_total_w, split_h, 12.0, my3_accent_soft());
-                    ui.stroke_rounded(split_x, split_y, split_total_w, split_h, 12.0, 1.5, my3_accent());
-                    ui.m3_wavy_circular_spinner(
-                        split_x + 22.0,
-                        split_y + 16.0,
-                        7.0,
-                        self.anim.shimmer_phase,
-                    );
-                    ui.m3_wavy_progress(
-                        split_x + 12.0,
-                        split_y + 32.0,
-                        (split_total_w - 24.0).max(40.0),
-                        5.5,
-                        0.68,
-                        self.anim.shimmer_phase,
-                        false,
-                    );
-                    ui.centered_fit(
-                        Face::SemiBold,
-                        14.0,
-                        [split_x + 34.0, split_y + 3.0, split_total_w - 44.0, 24.0],
-                        my3_text(),
-                        "Launching...",
-                    );
-                } else {
-                    let play_label = if installed {
-                        "Play Minecraft 26.3"
-                    } else if self.error.is_some() {
-                        "Retry installation"
-                    } else {
-                        "Download Minecraft 26.3"
-                    };
-                    let prof_label = format!("Profile {} v", self.catalog.config.profile + 1);
-                    let (lead_r, trail_r) = ui.m3_split_button(
-                        split_x,
-                        split_y,
-                        split_total_w,
-                        split_h,
-                        Some(Icon::Play),
-                        play_label,
-                        &prof_label,
-                        true,
-                    );
-                    self.targets.push((lead_r, Action::Play));
-                    self.targets.push((trail_r, Action::Profile));
-                }
-
-                let hero_text_max = (split_x - (content_x + 74.0) - 12.0).max(110.0);
-                let hero_title = ui.fit_text(
+                ui.centered_fit(
                     Face::SemiBold,
-                    20.5,
-                    if installed {
-                        "Ready to play"
-                    } else if compact {
-                        "Your Java worlds"
-                    } else {
-                        "Your Java worlds, on Android"
-                    },
-                    hero_text_max,
-                );
-                ui.text(
-                    Face::SemiBold,
-                    20.5,
-                    content_x + 74.0,
-                    card_y + 12.0,
+                    15.0,
+                    [x + inset, y + row_h / 2.0 - 20.0, label_w, 22.0],
                     my3_text(),
-                    &hero_title,
+                    &label,
                 );
-                let hero_sub = ui.fit_text(
+                let hint = if installed {
+                    "Можно играть".to_owned()
+                } else if selected == versions::NATIVE || selected.downloaded(&self.home) {
+                    "Нужна база 26.3".to_owned()
+                } else if horizon_client::official_install::ready(&self.home) {
+                    format!("Клиент {:.1} МиБ", selected.size as f64 / 1_048_576.0)
+                } else {
+                    "Клиент + база 26.3".to_owned()
+                };
+                ui.centered_fit(
                     Face::Regular,
-                    12.5,
-                    &format!(
-                        "Minecraft 26.3 • Profile {} • {}",
-                        self.catalog.config.profile + 1,
-                        self.catalog.config.renderer.label()
-                    ),
-                    hero_text_max,
-                );
-                ui.text(
-                    Face::Regular,
-                    12.5,
-                    content_x + 74.0,
-                    card_y + 38.0,
+                    11.0,
+                    [x + inset, y + row_h / 2.0 + 1.0, label_w, 18.0],
                     my3_muted(),
-                    &hero_sub,
+                    &hint,
                 );
+                if arrow > 0.0 {
+                    ui.icon(
+                        Icon::ChevronDown,
+                        x + version_w - inset - arrow,
+                        y + row_h / 2.0 - 8.0,
+                        16.0,
+                        my3_accent(),
+                    );
+                }
+                if !self.launching {
+                    self.targets.push((picker, Action::GameVersion));
+                }
+                let starting = self.launching || self.session_worker.is_some();
+                for (i, label, action, enabled) in [
+                    (
+                        0,
+                        if installed {
+                            "Скачано"
+                        } else {
+                            "Скачать"
+                        },
+                        Action::DownloadGame,
+                        !installed && !self.launching,
+                    ),
+                    (
+                        1,
+                        if starting && installed {
+                            "Запуск…"
+                        } else {
+                            "Играть"
+                        },
+                        Action::Play,
+                        installed && !starting,
+                    ),
+                ] {
+                    let left = x + version_w + gap + i as f32 * (action_w + gap);
+                    let rect = [left, y, action_w, row_h];
+                    if enabled {
+                        button(&mut ui, &mut self.targets, rect, label, action, true);
+                    } else {
+                        ui.rounded(left, y, action_w, row_h, 10.0, my3_accent_soft());
+                        ui.centered_fit(Face::SemiBold, 13.5, rect, my3_muted(), label);
+                    }
+                }
 
                 // Interactive Active Configuration Chips (Renderer Mode, FPS Mode, Control System)
                 let chip_y = card_y + hero_h - 32.0;
@@ -1712,8 +1729,15 @@ impl Launcher {
                     touch_cfg.control_style.label(),
                     touch_cfg.preset_name
                 );
-                let mut chip_x = content_x + 16.0;
+                let profile_tag = format!("Профиль {}", self.catalog.config.profile + 1);
+                let mut chip_x = content_x + pad;
                 for (lbl, act, hi, ic) in [
+                    (
+                        profile_tag.as_str(),
+                        Action::Profile,
+                        false,
+                        Icon::ChevronDown,
+                    ),
                     (renderer_tag.as_str(), Action::Renderer, true, Icon::Monitor),
                     (
                         fps_tag.as_str(),
@@ -1729,7 +1753,7 @@ impl Launcher {
                     ),
                 ] {
                     let cw_chip = (ui.measure(Face::SemiBold, 10.5, lbl) + 34.0)
-                        .clamp(92.0, (content_w - 32.0) * 0.46);
+                        .clamp(92.0, ((content_w - 32.0) * 0.46).max(92.0));
                     if chip_x + cw_chip > content_x + content_w - 12.0 {
                         break;
                     }
@@ -1756,7 +1780,9 @@ impl Launcher {
                 };
 
                 ui.m3_tonal_card(content_x, bento_y, left_w, bento_h, 16.0, false);
-                let ver_header = if let Some(ref info) = self.catalog.update_info {
+                let ver_header = if let Some(protocol) = selected.protocol {
+                    format!("MINECRAFT {}  •  ПРОТОКОЛ {protocol}", selected.id)
+                } else if let Some(ref info) = self.catalog.update_info {
                     format!(
                         "CHANGELOG — MINECRAFT 26.3 • HORIZON ANDROID v{} (DOWNLOADED)",
                         info.version
@@ -1779,7 +1805,13 @@ impl Launcher {
                     &fit_vh,
                 );
 
-                let changelog_lines: Vec<String> = if let Some(ref info) = self.catalog.update_info
+                let changelog_lines: Vec<String> = if selected.protocol.is_some() {
+                    vec![
+                        "Текстуры и протокол выбранной версии.".into(),
+                        "Одиночная игра работает на Horizon 26.3.".into(),
+                        "Общая база загружается один раз.".into(),
+                    ]
+                } else if let Some(ref info) = self.catalog.update_info
                     && !info.changelog.trim().is_empty()
                 {
                     info.changelog
@@ -6620,9 +6652,6 @@ impl Launcher {
     }
 
     pub(super) fn activate(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if self.session_worker.is_some() && self.chooser.is_none() && !self.exit_confirmation {
-            return Ok(());
-        }
         let (Some(r), Some(gui)) = (&self.renderer, &self.gui) else {
             return Ok(());
         };
@@ -6644,6 +6673,22 @@ impl Launcher {
             })
             .map(|(_, a)| *a);
         if crate::documents::busy() {
+            return Ok(());
+        }
+        if self.session_worker.is_some()
+            && self.chooser.is_none()
+            && !self.exit_confirmation
+            && (self.launching
+                || !matches!(
+                    action,
+                    Some(
+                        Action::GameVersion
+                            | Action::DownloadGame
+                            | Action::PauseInstall
+                            | Action::CancelInstall
+                    )
+                ))
+        {
             return Ok(());
         }
         if self.catalog.busy()
@@ -6689,8 +6734,9 @@ impl Launcher {
             Some(Action::CancelInstall) => {
                 self.install_cancelled.store(true, Ordering::Relaxed);
                 self.install_paused.store(false, Ordering::Relaxed);
-                self.worker = None;
-                self.catalog.status = "Game preparation cancelled.".into();
+                // Keep the receiver until the worker releases its files. Otherwise a
+                // second download could clear its cancellation flag and race the first.
+                self.catalog.status = "Отмена загрузки…".into();
             }
             Some(Action::PauseCatalogDownload) => {
                 self.catalog.toggle_pause();
@@ -7546,6 +7592,21 @@ impl Launcher {
                 self.catalog.offset = 0;
                 self.catalog.browse(&self.home);
             }
+            Some(Action::GameVersion) => {
+                if self.worker.is_none() && !self.launching {
+                    self.open_chooser(chooser::Kind::GameVersion);
+                }
+            }
+            Some(Action::SelectVersion(release)) => {
+                self.chooser = None;
+                if self.worker.is_none() && !self.launching {
+                    self.catalog.config.game_version = release.id.into();
+                    self.catalog.config.save(&self.home)?;
+                    self.error = None;
+                    self.catalog.status.clear();
+                }
+            }
+            Some(Action::DownloadGame) => self.download_game()?,
             Some(Action::Play) => self.action(events)?,
             Some(Action::WardrobeKind(cape)) => {
                 self.wardrobe.set_tab(cape);

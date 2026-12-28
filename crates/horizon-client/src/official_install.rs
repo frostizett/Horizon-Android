@@ -16,6 +16,9 @@ use std::{
 #[path = "official_install_cache.rs"]
 mod cache_input;
 
+#[path = "versions.rs"]
+pub mod versions;
+
 const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const LOCK: &str = include_str!("../../../research-lock.json");
 static INSTALLATION: Mutex<()> = Mutex::new(());
@@ -132,11 +135,13 @@ fn agent() -> ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT
         .get_or_init(|| {
-            ureq::AgentBuilder::new()
+            let builder = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(std::time::Duration::from_secs(30))
-                .timeout_read(std::time::Duration::from_secs(120))
-                .build()
+                .timeout_read(std::time::Duration::from_secs(120));
+            #[cfg(all(test, not(target_os = "android")))]
+            let builder = versions::host_test_transport(builder);
+            builder.build()
         })
         .clone()
 }
@@ -208,10 +213,20 @@ impl Download {
         Ok(file)
     }
     fn get(&self) -> Result<()> {
+        self.get_tracked(&|| Ok(()), |_| {})
+    }
+
+    fn get_tracked(
+        &self,
+        check: &impl Fn() -> Result<()>,
+        mut advance: impl FnMut(u64),
+    ) -> Result<()> {
+        check()?;
         // Keep the opened inode while checking it: Android may unlink cache
         // entries between metadata, checksum validation and preparation.
         match fs::File::open(&self.path) {
             Ok(file) if file.metadata()?.len() == self.size && hash(&file)? == self.sha1 => {
+                advance(self.size);
                 return Ok(());
             }
             Ok(_) => {}
@@ -225,7 +240,9 @@ impl Download {
             }
         }
         let partial = self.path.with_extension("partial");
+        let mut reported = 0;
         for attempt in 0..3 {
+            check()?;
             let result = (|| -> Result<()> {
                 // Recreate on every retry, not only before the first attempt.
                 fs::create_dir_all(self.path.parent().ok_or("Missing download directory")?)?;
@@ -235,7 +252,15 @@ impl Download {
                     .into_reader()
                     .take(self.size + 1);
                 let mut output = fs::File::create(&partial)?;
-                let count = std::io::copy(&mut input, &mut output)?;
+                let count = transfer(
+                    &mut input,
+                    &mut output,
+                    self.size,
+                    &mut reported,
+                    check,
+                    &mut advance,
+                )?;
+                check()?;
                 output.flush()?;
                 drop(output);
                 if count != self.size || hash(fs::File::open(&partial)?)? != self.sha1 {
@@ -248,6 +273,7 @@ impl Download {
                 return result;
             }
             let _ = fs::remove_file(&partial);
+            check()?;
             if attempt == 2 {
                 return result.map_err(|error| {
                     format!(
@@ -264,6 +290,35 @@ impl Download {
 
     fn open(&self) -> Result<fs::File> {
         cache_input::open(&self.path, || self.get())
+    }
+}
+
+// A retry starts at zero on the wire. Count only new bytes in the progress bar.
+fn transfer(
+    mut input: impl Read,
+    mut output: impl Write,
+    size: u64,
+    reported: &mut u64,
+    check: &impl Fn() -> Result<()>,
+    mut advance: impl FnMut(u64),
+) -> Result<u64> {
+    let mut buffer = [0; 65536];
+    let mut count = 0;
+    loop {
+        check()?;
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(count);
+        }
+        count += n as u64;
+        if count > size {
+            return Err("Mojang file exceeds declared size".into());
+        }
+        output.write_all(&buffer[..n])?;
+        if count > *reported {
+            advance(count - *reported);
+            *reported = count;
+        }
     }
 }
 
@@ -341,7 +396,16 @@ fn validate_manifest(bytes: &[u8], checksum: &str, version: &str, pins: &Value) 
 }
 
 pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + Sync) -> Result<()> {
+    install_checked(home, progress, || Ok(()))
+}
+
+fn install_checked(
+    home: &Path,
+    progress: impl Fn(InstallProgress) + Sync,
+    check: impl Fn() -> Result<()> + Sync,
+) -> Result<()> {
     let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
+    check()?;
     let report = |stage, done, total| progress(InstallProgress { stage, done, total });
     report(InstallStage::Metadata, 0, 0);
     let version = horizon_core::VANILLA_VERSION;
@@ -376,7 +440,7 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
     let bytes = metadata_bytes(manifest_url)?;
     let manifest = validate_manifest(&bytes, checksum, version, pins)?;
     let index = Download::from(&manifest["assetIndex"], cache.join("asset-index.json"))?;
-    index.get()?;
+    index.get_tracked(&check, |_| {})?;
     let index: Value = serde_json::from_reader(index.open()?)?;
     let objects = index["objects"]
         .as_object()
@@ -421,15 +485,16 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(i) else { break };
-                    if let Err(e) = file.get() {
+                    if let Err(e) = file.get_tracked(&check, |bytes| {
+                        report(
+                            InstallStage::Download,
+                            done.fetch_add(bytes, Ordering::Relaxed) + bytes,
+                            total,
+                        );
+                    }) {
                         *error.lock().unwrap() = Some(e.to_string());
                         break;
                     }
-                    report(
-                        InstallStage::Download,
-                        done.fetch_add(file.size, Ordering::Relaxed) + file.size,
-                        total,
-                    );
                 }
             });
         }
@@ -448,6 +513,7 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
         report(InstallStage::Extract, 0, 0);
         let mut zip = zip::ZipArchive::new(files[0].open()?)?;
         for i in 0..zip.len() {
+            check()?;
             let mut entry = zip.by_index(i)?;
             let name = entry.name()?;
             if !(name.starts_with("assets/") || name.starts_with("data/")) || entry.is_dir() {
@@ -466,6 +532,7 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
             .map(|file| (file.path.as_path(), file))
             .collect();
         for (name, from) in assets {
+            check()?;
             let path = stage.join("assets").join(relative(name)?);
             fs::create_dir_all(path.parent().ok_or("Missing asset parent")?)?;
             let input = downloads
@@ -476,13 +543,16 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
             std::io::copy(&mut input.open()?, &mut fs::File::create(&path)?)
                 .map_err(|error| format!("Could not prepare Minecraft asset {name}: {error}"))?;
         }
+        check()?;
         crate::resource_install::extract(&home.join("engine-data.zip"), &stage)?;
         report(InstallStage::WorldData, 0, 0);
         crate::android_resources::rebuild(&stage)?;
+        check()?;
         report(InstallStage::Controls, 0, 0);
         crate::android_resources::controls_with_progress(&stage, |done, total| {
             report(InstallStage::Controls, done, total)
         })?;
+        check()?;
         report(InstallStage::Finalize, 0, 0);
         fs::write(stage.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
         // Android can evict cache files under storage pressure. The verified
@@ -538,9 +608,9 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
 mod tests {
     use super::*;
 
-    struct CacheHome(PathBuf);
+    pub(super) struct CacheHome(PathBuf);
     impl CacheHome {
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -549,7 +619,7 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    fn cache_home() -> CacheHome {
+    pub(super) fn cache_home() -> CacheHome {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -572,7 +642,7 @@ mod tests {
         home
     }
 
-    fn mark_cache_install_ready(home: &Path) {
+    pub(super) fn mark_cache_install_ready(home: &Path) {
         let root = home
             .join(".local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);

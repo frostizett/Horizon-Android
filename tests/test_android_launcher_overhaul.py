@@ -336,9 +336,9 @@ class LauncherOverhaulTests(unittest.TestCase):
         self.assertIn("pub fn request_editor_back(&mut self) -> bool", editor)
         self.assertIn("Unsaved Layout Changes", touch_ui)
 
-        # Main Launcher "Launching..." state & Virtual Mouse Speed slider
+        # Main launcher launch state and Virtual Mouse Speed slider
         self.assertIn("pub(super) launching: bool,", launcher)
-        self.assertIn('"Launching..."', launcher_pages)
+        self.assertIn('"Запуск…"', launcher_pages)
         self.assertIn("pub mouse_speed_dragging: bool,", touch_ui)
 
 

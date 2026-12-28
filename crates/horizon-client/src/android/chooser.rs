@@ -7,6 +7,7 @@ use crate::catalog::RendererMode;
 use horizon_client::ui_theme::{Face, Ui};
 
 pub(super) enum Kind {
+    GameVersion,
     Aspect,
     DisplayHz,
     CacheBudget,
@@ -30,7 +31,9 @@ impl Launcher {
     pub(super) fn open_chooser(&mut self, kind: Kind) {
         crate::platform::hide();
         self.catalog.editing = None;
-        let device = if matches!(kind, Kind::Renderer) {
+        let device = if matches!(kind, Kind::GameVersion) {
+            Some("Общая база и одиночные миры — Horizon 26.3".to_owned())
+        } else if matches!(kind, Kind::Renderer) {
             self.renderer.as_ref().map(|r| {
                 format!(
                     "GPU: {} / {} {}",
@@ -42,6 +45,27 @@ impl Launcher {
         };
         let c = &self.catalog.config;
         let (title, help, choices) = match kind {
+            Kind::GameVersion => (
+                "Версия игры",
+                "1.21.x меняет текстуры и протокол сервера.",
+                horizon_client::official_install::versions::RELEASES.iter().map(|&release| {
+                    let state = if release.ready(&self.home) {
+                        "Установлено".to_owned()
+                    } else if release.downloaded(&self.home) {
+                        "Нужна общая база".to_owned()
+                    } else if release.protocol.is_some() {
+                        format!("Клиент {:.1} МиБ", release.size as f64 / 1_048_576.0)
+                    } else {
+                        "Скачать базу".to_owned()
+                    };
+                    let details = match release.protocol {
+                        Some(protocol) => format!("{state} • Протокол {protocol}"),
+                        None => format!("{state} • Автовыбор протокола"),
+                    };
+                    (format!("Minecraft {}", release.id), details,
+                        Action::SelectVersion(release), release.id == c.game_version)
+                }).collect(),
+            ),
             Kind::Aspect => (
                 "Aspect ratio",
                 "Fits the entire picture without stretching. Touch coordinates follow the picture. Portrait swaps width and height.",

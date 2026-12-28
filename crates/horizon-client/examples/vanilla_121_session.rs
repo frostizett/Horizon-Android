@@ -26,8 +26,17 @@ mod loopback {
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(25679);
         let address = format!("127.0.0.1:{port}");
-        let (status, _) = net::ping(&address, Duration::from_secs(8)).unwrap();
-        let version = &status["version"];
+        // With an installed launch profile the server can disable status entirely.
+        let version = if let Ok(id) = std::env::var("HORIZON_TEST_RELEASE") {
+            use horizon_client::official_install::versions::{self, Release};
+            let home = PathBuf::from(std::env::var_os("HORIZON_VERSION_TEST_HOME").unwrap());
+            let release = Release::lookup(&id);
+            assert_eq!(release.id, id);
+            versions::activate(&home, release).unwrap();
+            serde_json::json!({"name":id, "protocol":versions::active_protocol()})
+        } else {
+            net::ping(&address, Duration::from_secs(8)).unwrap().0["version"].clone()
+        };
         assert!(matches!(version["protocol"].as_i64(), Some(767..=774)));
         let mut session = Session::connect(
             &address,

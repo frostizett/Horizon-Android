@@ -60,6 +60,7 @@ impl RendererMode {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub game_version: String,
     pub profile: u32,
     pub proxy: Option<String>,
     pub name: String,
@@ -122,6 +123,7 @@ fn default_true() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            game_version: horizon_core::VANILLA_VERSION.into(),
             profile: 0,
             proxy: None,
             name: String::new(),
@@ -208,6 +210,10 @@ impl Config {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let mut config: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        config.game_version =
+            horizon_client::official_install::versions::Release::lookup(&config.game_version)
+                .id
+                .into();
         if cfg!(target_pointer_width = "32") && value.get("renderer").is_none() {
             config.renderer = RendererMode::VulkanCompatibility;
         }

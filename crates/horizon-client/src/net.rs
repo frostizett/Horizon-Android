@@ -560,14 +560,19 @@ fn run(
                 target
             }
         };
-        // Probe on the network worker only. Single player and the native
-        // friends relay never negotiate a foreign version. Servers that hide
-        // status still get a normal native login.
+        // A selected release fixes the handshake even on multi-version servers
+        // or with status replies disabled. Preserve discovery for LAN and Auto.
         if !address.starts_with(FRIEND) {
-            version = ping(address, Duration::from_secs(3))
-                .ok()
-                .and_then(|(status, _)| status["version"]["protocol"].as_i64())
-                .and_then(compat::Version::from_status);
+            if !lan {
+                version = crate::official_install::versions::active_protocol()
+                    .and_then(compat::Version::from_status);
+            }
+            if version.is_none() {
+                version = ping(address, Duration::from_secs(3))
+                    .ok()
+                    .and_then(|(status, _)| status["version"]["protocol"].as_i64())
+                    .and_then(compat::Version::from_status);
+            }
         }
         let (c, host, port) = connect_tcp(&host, port, address.starts_with(FRIEND), READ_TIMEOUT)
             .map_err(Reason::plain)?;

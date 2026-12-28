@@ -524,6 +524,32 @@ pub fn folder(dir: &Path, format: (i64, i64)) -> Vec<Pack> {
 type Provided = (Option<PathBuf>, String);
 /// Files a pack provides under `assets/`, keyed by their resource name; active
 /// overlay directories are applied after the base, in order, later wins.
+/// Mount only texture families shared with the native renderer. In particular,
+/// do not let an older JAR override models, GUI atlases, shaders or game data.
+pub fn version_pack(version: &str, jar: &Path) -> Pack {
+    Pack {
+        id: format!("horizon/vanilla/{version}"),
+        title: Text::literal(format!("Minecraft {version}")),
+        source: Source::Zip(jar.to_owned()),
+        description: Text::empty(),
+        raw_description: Text::empty(),
+        description_style: Style::default(),
+        compatible: true,
+        compatibility: crate::pack_screen::Compat::Compatible,
+        overlays: vec![],
+        filter: vec![],
+    }
+}
+
+fn version_texture(name: &str) -> bool {
+    name.strip_prefix("assets/minecraft/textures/")
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(family, file)| {
+            matches!(family, "block" | "item" | "particle" | "environment")
+                && (file.ends_with(".png") || file.ends_with(".png.mcmeta"))
+        })
+}
+
 fn pack_files(pack: &Pack) -> io::Result<BTreeMap<String, Provided>> {
     let mut out = BTreeMap::new();
     let roots = std::iter::once(String::new())
@@ -554,7 +580,11 @@ fn pack_files(pack: &Pack) -> io::Result<BTreeMap<String, Provided>> {
             let zip = Zip::open(z)?;
             for root in &roots {
                 let prefix = format!("{root}assets/");
+                let vanilla = pack.id.starts_with("horizon/vanilla/");
                 for name in zip.names().filter(|name| stays_inside(name)) {
+                    if vanilla && !version_texture(name) {
+                        continue;
+                    }
                     if let Some(rest) = name.strip_prefix(&prefix) {
                         out.insert(format!("assets/{rest}"), (None, name.to_owned()));
                     }
