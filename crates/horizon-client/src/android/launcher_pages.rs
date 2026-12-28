@@ -1,3 +1,6 @@
+#[path = "version_layout.rs"]
+mod version_layout;
+
 use super::*;
 use crate::catalog::SettingsCategory;
 use horizon_client::{
@@ -874,6 +877,53 @@ fn draw_my3_progress_view(
     ui.rounded(content_x, card_y, content_w, card_h, 12.0, my3_surface());
     ui.border(content_x, card_y, content_w, card_h, 12.0, my3_border());
 
+    if content_w < 420.0 && matches!(pause_action, Action::PauseInstall) {
+        let x = content_x + 8.0;
+        let width = content_w - 16.0;
+        let line = |offset| [x, card_y + offset, width, 22.0];
+        let step = format!("Шаг {} / {}", step_index + 1, steps.len());
+        let counter = format!("{}  {:.0}%", subtitle_right, clamped * 100.0);
+        let metrics = if speed_label.is_empty() {
+            subtitle_left.to_owned()
+        } else {
+            format!("{speed_label}  {eta_label}")
+        };
+        ui.centered_fit(Face::SemiBold, 14.0, line(12.0), my3_text(), title);
+        ui.centered_fit(Face::Regular, 12.0, line(38.0), my3_muted(), &step);
+        ui.centered_fit(Face::SemiBold, 12.0, line(65.0), my3_text(), stage_text);
+        ui.m3_wavy_progress(
+            x,
+            card_y + 98.0,
+            width,
+            11.0,
+            clamped,
+            shimmer_phase,
+            paused,
+        );
+        if !subtitle_right.is_empty() {
+            ui.centered_fit(Face::Medium, 11.0, line(119.0), my3_text(), &counter);
+        }
+        ui.centered_fit(Face::Regular, 11.0, line(146.0), my3_muted(), &metrics);
+        let y = card_y + card_h - 54.0;
+        let w = (width - 6.0) / 2.0;
+        button(
+            ui,
+            targets,
+            [x, y, w, 44.0],
+            if paused { "Далее" } else { "Пауза" },
+            pause_action,
+            true,
+        );
+        button(
+            ui,
+            targets,
+            [x + w + 6.0, y, w, 44.0],
+            "Отмена",
+            cancel_action,
+            false,
+        );
+        return;
+    }
     let inner_x = content_x + 18.0;
     let inner_w = (content_w - 36.0).max(120.0);
     let head_y = card_y + 16.0;
@@ -1620,22 +1670,16 @@ impl Launcher {
                     16.0
                 };
                 let total_avail_h = (h - card_y - bottom_reserve).clamp(210.0, 360.0);
-                let hero_h = (total_avail_h * 0.44).clamp(96.0, 126.0);
+                let layout = version_layout::layout(content_x, card_y, content_w, total_avail_h);
+                let hero_h = layout.height;
                 let bento_y = card_y + hero_h + 10.0;
                 let bento_h = (total_avail_h - hero_h - 10.0).max(108.0);
 
                 // Keep selection, download and launch separate. The inactive button
                 // has no touch or controller target, including during account preparation.
                 ui.m3_tonal_card(content_x, card_y, content_w, hero_h, 18.0, true);
-                let pad = if compact { 8.0 } else { 14.0 };
-                let gap = if compact { 5.0 } else { 10.0 };
-                let row_w = content_w - pad * 2.0 - gap * 2.0;
-                let version_w = row_w * 0.40;
-                let action_w = (row_w - version_w) / 2.0;
-                let x = content_x + pad;
-                let y = card_y + 10.0;
-                let row_h = (hero_h - 50.0).clamp(44.0, 60.0);
-                let picker = [x, y, version_w, row_h];
+                let picker = layout.version;
+                let [x, y, version_w, row_h] = picker;
                 ui.rounded(x, y, version_w, row_h, 12.0, my3_surface_high());
                 ui.border(x, y, version_w, row_h, 12.0, my3_accent());
                 let inset = if version_w < 110.0 { 4.0 } else { 10.0 };
@@ -1704,13 +1748,14 @@ impl Launcher {
                         installed && !starting,
                     ),
                 ] {
-                    let left = x + version_w + gap + i as f32 * (action_w + gap);
-                    let rect = [left, y, action_w, row_h];
+                    let rect = layout.actions[i];
                     if enabled {
                         button(&mut ui, &mut self.targets, rect, label, action, true);
                     } else {
-                        ui.rounded(left, y, action_w, row_h, 10.0, my3_accent_soft());
-                        ui.centered_fit(Face::SemiBold, 13.5, rect, my3_muted(), label);
+                        let [left, top, width, height] = rect;
+                        ui.rounded(left, top, width, height, 10.0, my3_accent_soft());
+                        let size = if width < 85.0 { 11.0 } else { 13.5 };
+                        ui.centered_fit(Face::SemiBold, size, rect, my3_muted(), label);
                     }
                 }
 
@@ -1730,7 +1775,7 @@ impl Launcher {
                     touch_cfg.preset_name
                 );
                 let profile_tag = format!("Профиль {}", self.catalog.config.profile + 1);
-                let mut chip_x = content_x + pad;
+                let mut chip_x = x;
                 for (lbl, act, hi, ic) in [
                     (
                         profile_tag.as_str(),

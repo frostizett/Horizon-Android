@@ -549,9 +549,11 @@ fn install_checked(
         crate::android_resources::rebuild(&stage)?;
         check()?;
         report(InstallStage::Controls, 0, 0);
-        crate::android_resources::controls_with_progress(&stage, |done, total| {
-            report(InstallStage::Controls, done, total)
-        })?;
+        crate::android_resources::controls_checked(
+            &stage,
+            |done, total| report(InstallStage::Controls, done, total),
+            &check,
+        )?;
         check()?;
         report(InstallStage::Finalize, 0, 0);
         fs::write(stage.join("android-downloads-v2.json"), b"{\"schema\":2}")?;

@@ -277,7 +277,7 @@ pub fn active_pack() -> Option<crate::packs::Pack> {
 // The opt-in network test can run on a host behind a system HTTPS proxy.
 // Keep certificate verification enabled and the Android trust store unchanged.
 #[cfg(all(test, not(target_os = "android")))]
-pub(super) fn host_test_transport(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+pub(crate) fn host_test_transport(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
     use ureq::rustls::{
         ClientConfig, RootCertStore,
         pki_types::{CertificateDer, pem::PemObject},
@@ -497,6 +497,59 @@ mod tests {
         prepare(
             home,
             release,
+            |_, _| panic!("unnecessary second transfer"),
+            || Ok(()),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "audio"))]
+    #[test]
+    #[ignore = "downloads the common files, controls and 1.21.1 into a fresh test directory"]
+    fn check_fresh_install() -> Result<()> {
+        let home = PathBuf::from(std::env::var("HORIZON_FRESH_TEST_HOME")?);
+        assert!(home.join("engine-data.zip").is_file());
+        assert!(!super::super::ready(&home));
+        let target = Release::lookup("1.21.1");
+        let last = Mutex::new(None);
+        prepare(
+            &home,
+            target,
+            |r, step| {
+                let mut previous = last.lock().unwrap();
+                let state = (r.id, step.stage);
+                if *previous != Some(state) {
+                    println!("{} {:?}, total {}", r.id, step.stage, step.total);
+                    *previous = Some(state);
+                }
+            },
+            || Ok(()),
+        )?;
+        assert!(target.ready(&home));
+        target.verify_cached(&target.root(&home))?;
+        let root = home.join(".local/horizon-client").join(NATIVE.id);
+        assert!(
+            root.join("assets/minecraft/textures/gui/bedrock/LICENSE.md")
+                .is_file()
+        );
+        assert!(root.join("worldgen/biomes.json").is_file());
+        // Mount the real archive over the installed shared resources, including a cache hit.
+        let jar = target.root(&home).join("client.jar");
+        let pack = crate::packs::version_pack(target.id, &jar);
+        let texture = "assets/minecraft/textures/block/stone.png";
+        let bytes = crate::zip::Zip::open(&jar)?.read(texture)?;
+        for _ in 0..2 {
+            let mounted = crate::packs::resource_root(
+                &root,
+                std::slice::from_ref(&pack),
+                &home.join("overlay"),
+            )?;
+            assert_eq!(fs::read(mounted.join(texture))?, bytes);
+            assert!(mounted.join("worldgen/biomes.json").is_file());
+        }
+        prepare(
+            &home,
+            target,
             |_, _| panic!("unnecessary second transfer"),
             || Ok(()),
         )?;

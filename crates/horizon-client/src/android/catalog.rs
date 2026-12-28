@@ -511,7 +511,6 @@ impl SettingsCategory {
 
 #[derive(Clone, Copy)]
 pub struct TransferTracker {
-    pub started_at: std::time::Instant,
     pub last_sample_at: std::time::Instant,
     pub last_mib: f64,
     pub speed_mib_s: f64,
@@ -521,7 +520,6 @@ impl Default for TransferTracker {
     fn default() -> Self {
         let now = std::time::Instant::now();
         Self {
-            started_at: now,
             last_sample_at: now,
             last_mib: 0.0,
             speed_mib_s: 0.0,
@@ -536,7 +534,7 @@ impl TransferTracker {
     pub fn observe(&mut self, done_mib: f64, paused: bool) {
         let now = std::time::Instant::now();
         self.paused = paused;
-        if paused {
+        if paused || done_mib < self.last_mib {
             self.last_sample_at = now;
             self.last_mib = done_mib;
             self.speed_mib_s = 0.0;
@@ -552,15 +550,15 @@ impl TransferTracker {
                 } else {
                     self.speed_mib_s * 0.68 + inst * 0.32
                 };
-            } else if dt > 1.2 {
-                let avg_dt = now.duration_since(self.started_at).as_secs_f64().max(0.5);
-                self.speed_mib_s = (done_mib / avg_dt).max(0.4);
+            } else {
+                // Keep the sample baseline while stalled, including time between chunks.
+                if dt > 1.2 {
+                    self.speed_mib_s = 0.0;
+                }
+                return;
             }
             self.last_sample_at = now;
             self.last_mib = done_mib;
-        } else if self.speed_mib_s <= 0.01 && done_mib > 0.0 {
-            let avg_dt = now.duration_since(self.started_at).as_secs_f64().max(0.25);
-            self.speed_mib_s = (done_mib / avg_dt).clamp(0.5, 95.0);
         }
     }
     pub fn speed_label(&self) -> String {

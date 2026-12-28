@@ -41,5 +41,11 @@ mod official_install;
 #[path = "../src/resource_install.rs"]
 mod resource_install;
 #[cfg(test)]
+#[path = "../src/android_resources.rs"]
+mod android_resources;
+#[cfg(test)]
+#[path = "../src/android/version_layout.rs"]
+mod version_layout;
+#[cfg(test)]
 #[path = "../src/ui_theme.rs"]
 mod ui_theme;

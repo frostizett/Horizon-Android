@@ -132,6 +132,14 @@ pub fn controls(root: &Path) -> Result<()> {
     controls_with_progress(root, |_, _| {})
 }
 pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Result<()> {
+    controls_checked(root, progress, || Ok(()))
+}
+
+pub(crate) fn controls_checked(
+    root: &Path,
+    progress: impl Fn(u64, u64),
+    check: impl Fn() -> Result<()>,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
@@ -141,16 +149,19 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
         .as_str()
         .ok_or("Missing control revision")?;
     let target = root.join("assets/minecraft/textures/gui/bedrock");
-    let agent = ureq::AgentBuilder::new()
+    let builder = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(std::time::Duration::from_secs(30))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build();
+        .timeout_read(std::time::Duration::from_secs(60));
+    #[cfg(all(test, not(target_os = "android")))]
+    let builder = crate::official_install::versions::host_test_transport(builder);
+    let agent = builder.build();
     let entries = manifest["files"]
         .as_array()
         .ok_or("Missing control files")?;
     progress(0, entries.len() as u64);
     for (index, entry) in entries.iter().enumerate() {
+        check()?;
         let name = entry["path"].as_str().ok_or("Missing control path")?;
         let hash = entry["sha256"].as_str().ok_or("Missing control checksum")?;
         let size = entry["size"]
@@ -181,16 +192,31 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
         };
         let url =
             format!("https://raw.githubusercontent.com/Mojang/bedrock-samples/{revision}/{source}");
-        let mut bytes = Vec::new();
-        agent
-            .get(&url)
-            .call()?
-            .into_reader()
-            .take(size + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != hash {
-            return Err(format!("Control texture checksum mismatch: {name}").into());
-        }
+        let download = || -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            agent
+                .get(&url)
+                .call()?
+                .into_reader()
+                .take(size + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != hash {
+                return Err(format!("Control texture checksum mismatch: {name}").into());
+            }
+            Ok(bytes)
+        };
+        let mut attempt = 0;
+        let bytes = loop {
+            check()?;
+            match download() {
+                Ok(data) => break data,
+                Err(error) if attempt == 2 => return Err(format!("Control {name}: {error}").into()),
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(500 * attempt));
+                }
+            }
+        };
         fs::create_dir_all(file.parent().ok_or("Missing texture parent")?)?;
         fs::write(file, bytes)?;
         progress(index as u64 + 1, entries.len() as u64);
