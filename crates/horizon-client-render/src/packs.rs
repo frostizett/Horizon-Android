@@ -682,13 +682,6 @@ fn build_overlay_uncached(
     }
     // Vanilla sits below every pack, so filters hide its files too.
     let filters: Vec<&Filter> = packs.iter().flat_map(|p| &p.filter).collect();
-    let touched_dirs: BTreeSet<String> = files
-        .keys()
-        .flat_map(|f| {
-            let parts: Vec<&str> = f.split('/').collect();
-            (1..parts.len()).map(move |n| parts[..n].join("/"))
-        })
-        .collect();
     let zips: Vec<Option<Zip>> = packs
         .iter()
         .map(|p| {
@@ -701,8 +694,56 @@ fn build_overlay_uncached(
         .collect();
     // Stacked files merge every layer, vanilla's first (unless filtered).
     let mut merged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // Legacy server models often refer to textures outside the default atlas
+    // directories. Supply only referenced, present sprites at lowest priority.
+    let mut extras = BTreeSet::new();
+    for (name, (owner, (_, inner))) in &files {
+        if !packs[*owner].id.starts_with("server/")
+            || !name.ends_with(".json")
+            || !name.contains("/models/")
+        {
+            continue;
+        }
+        let Some(model) = zips[*owner]
+            .as_ref()
+            .and_then(|z| z.read(inner).ok())
+            .and_then(|bytes| parse_meta(&bytes))
+        else {
+            continue;
+        };
+        for texture in model["textures"]
+            .as_object()
+            .into_iter()
+            .flat_map(|t| t.values())
+        {
+            let Some(sprite) = texture
+                .as_str()
+                .or_else(|| texture["sprite"].as_str())
+                .and_then(|s| horizon_assets::item_model::identifier(s).ok())
+            else {
+                continue;
+            };
+            let Some((namespace, path)) = sprite.split_once(':') else {
+                continue;
+            };
+            if files.contains_key(&format!("assets/{namespace}/textures/{path}.png")) {
+                extras.insert(sprite);
+            }
+        }
+    }
+    const ITEMS: &str = "assets/minecraft/atlases/items.json";
+    if !extras.is_empty() {
+        stacks.entry(ITEMS.into()).or_default();
+    }
     for (name, stack) in &stacks {
         let mut layers = Vec::new();
+        if name == ITEMS && !extras.is_empty() {
+            let sources: Vec<_> = extras
+                .iter()
+                .map(|id| serde_json::json!({"type":"single","resource":id}))
+                .collect();
+            layers.push(serde_json::to_vec(&serde_json::json!({"sources":sources}))?);
+        }
         dependencies.file(&vanilla.join(name));
         if !filters.iter().any(|f| f.blocks(name))
             && let Ok(bytes) = fs::read(vanilla.join(name))
@@ -725,6 +766,14 @@ fn build_overlay_uncached(
             merged.insert(name.clone(), bytes);
         }
     }
+    let touched_dirs: BTreeSet<String> = files
+        .keys()
+        .chain(merged.keys())
+        .flat_map(|f| {
+            let parts: Vec<&str> = f.split('/').collect();
+            (1..parts.len()).map(move |n| parts[..n].join("/"))
+        })
+        .collect();
     #[allow(clippy::too_many_arguments)]
     fn mirror(
         rel: &str,
@@ -763,7 +812,11 @@ fn build_overlay_uncached(
         } else {
             format!("{rel}/")
         };
-        for f in files.keys().filter_map(|f| f.strip_prefix(&prefix)) {
+        for f in files
+            .keys()
+            .chain(merged.keys())
+            .filter_map(|f| f.strip_prefix(&prefix))
+        {
             names.insert(f.split('/').next().unwrap_or("").to_owned());
         }
         for name in names {

@@ -239,14 +239,8 @@ fn atlas_sprites(root: &Path, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<
             if have.contains(name.as_str()) {
                 continue;
             }
-            // A vanilla file is packed under its own name already: only a
-            // renamed one is new. Other namespaces' files (content mods) are
-            // never in the walked directories.
-            if let SpriteOrigin::File(texture) = &origin
-                && texture.strip_prefix("minecraft:") == Some(name.as_str())
-            {
-                continue;
-            }
+            // The folder walk misses a pack's custom directories, even for
+            // minecraft: sprites. The "have" check above handles duplicates.
             let slot = *slots.entry(name.clone()).or_insert_with(|| {
                 names.push((name, Vec::new()));
                 names.len() - 1

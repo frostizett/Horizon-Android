@@ -66,6 +66,7 @@ impl ModelLibrary {
     fn item_generator_model() -> CuboidModel {
         CuboidModel {
             parent: None,
+            item_overrides: Vec::new(),
             ambient_occlusion: None,
             gui_light: Some(GuiLight::Front),
             textures: BTreeMap::from([(
@@ -102,6 +103,13 @@ impl ModelLibrary {
             missing,
         })
     }
+    /// Look up a legacy server item override without parsing JSON during a frame.
+    pub fn item_override(&self, base: &str, value: f32) -> Option<&str> {
+        let overrides = &self.models.get(base)?.item_overrides;
+        let end = overrides.partition_point(|(threshold, _)| *threshold <= value);
+        Some(&overrides.get(end.checked_sub(1)?)?.1)
+    }
+
     /// Follow the complete parent chain. A missing resource uses the built-in
     /// model; a cyclic chain is rejected, as native discovery excludes it.
     /// The returned model can outlive this library without copying its elements.
@@ -222,6 +230,7 @@ pub fn missing_model() -> CuboidModel {
         .collect();
     CuboidModel {
         parent: None,
+        item_overrides: Vec::new(),
         ambient_occlusion: None,
         gui_light: None,
         elements: Some(vec![Some(Element {

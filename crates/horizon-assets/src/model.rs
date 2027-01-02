@@ -59,6 +59,9 @@ pub enum TextureSlot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CuboidModel {
     pub parent: Option<String>,
+    /// Pre-1.21.4 server packs dispatch a model by the first custom value.
+    /// Sorted thresholds, with shadowed entries discarded at load time.
+    pub item_overrides: Vec<(f32, String)>,
     pub ambient_occlusion: Option<bool>,
     pub gui_light: Option<GuiLight>,
     pub textures: BTreeMap<String, TextureSlot>,
@@ -185,8 +188,39 @@ impl CuboidModel {
             .get("display")
             .map(|r| ItemTransforms::decode(r))
             .transpose()?;
+        let mut item_overrides = Vec::<(f32, String)>::new();
+        if let Some(raw) = obj.get("overrides")
+            && let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw.get())
+        {
+            for entry in entries {
+                // A compound predicate must never become an unconditional skin.
+                let Some(predicate) = entry["predicate"].as_object() else {
+                    continue;
+                };
+                if predicate.len() != 1 {
+                    continue;
+                }
+                let Some(value) = predicate.get("custom_model_data").and_then(|v| v.as_f64())
+                else {
+                    continue;
+                };
+                let Some(model) = entry["model"].as_str().and_then(|id| identifier(id).ok()) else {
+                    continue;
+                };
+                let threshold = value as f32;
+                if !threshold.is_finite() {
+                    continue;
+                }
+                // Vanilla tests overrides in reverse declaration order.
+                while item_overrides.last().is_some_and(|(v, _)| *v >= threshold) {
+                    item_overrides.pop();
+                }
+                item_overrides.push((threshold, model));
+            }
+        }
         Ok(Self {
             parent,
+            item_overrides,
             ambient_occlusion,
             gui_light,
             textures,

@@ -672,6 +672,12 @@ impl ItemRenderer {
             seed,
         };
         let resolved = self.models.resolve(stack, &ctx, env);
+        let legacy_value = stack
+            .patch
+            .get("minecraft:custom_model_data")
+            .and_then(Option::as_ref)
+            .and_then(|data| data.get("floats")?.get(0)?.as_f64())
+            .map(|n| n as f32);
         let mut animated = false;
         let layers = resolved
             .layers
@@ -679,8 +685,11 @@ impl ItemRenderer {
             .map(|layer| {
                 let (geometry, baked, extents) = match layer.content {
                     LayerContent::Model { model } => {
-                        let baked = self.bake(&model);
-                        let extents = self.quad_extents(&model, &baked);
+                        let model = legacy_value
+                            .and_then(|value| self.library.item_override(&model, value))
+                            .unwrap_or(&model);
+                        let baked = self.bake(model);
+                        let extents = self.quad_extents(model, &baked);
                         (LayerGeometry::Quads(baked.clone()), baked, extents)
                     }
                     LayerContent::Missing => {
@@ -809,7 +818,21 @@ pub fn stack_view(stack: &crate::items::ItemStack) -> StackView {
             let key = k.to_string_lossy();
             match key.strip_prefix('!') {
                 Some(removed) => view.patch.insert(removed.to_owned(), None),
-                None => view.patch.insert(key, Some(tag_json(v))),
+                None => {
+                    let mut data = tag_json(v);
+                    // NBT stores booleans as bytes. The item model condition
+                    // reads JSON booleans, while tints and floats stay numeric.
+                    if key == "minecraft:custom_model_data"
+                        && let Some(flags) = data.get_mut("flags").and_then(Value::as_array_mut)
+                    {
+                        for flag in flags {
+                            if let Some(n) = flag.as_i64() {
+                                *flag = Value::Bool(n != 0);
+                            }
+                        }
+                    }
+                    view.patch.insert(key, Some(data))
+                }
             };
         }
     }

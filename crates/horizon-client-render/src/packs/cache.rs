@@ -13,7 +13,8 @@ use std::{collections::BTreeSet, fs, io, path::Path, path::PathBuf};
 // Version 5 read every vanilla file to stamp it on Windows.
 // Version 6 stamps vanilla's files by their metadata on Windows too.
 // Version 7 accepts a leading UTF-8 BOM in merged JSON, including server fonts.
-const VERSION: u32 = 7;
+// Version 8 adds fallback atlas entries for textures referenced by server models.
+const VERSION: u32 = 8;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Dependencies {
