@@ -4,6 +4,7 @@
 //! reports back to the server. The game drives it: it shows the prompt,
 //! starts the downloads [`ServerPacks::tick`] asks for and reloads the
 //! resources with [`ServerPacks::active`] when it asks for a reload.
+#[path = "server_packs/download.rs"]
 pub mod download;
 
 use std::path::PathBuf;

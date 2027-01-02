@@ -61,7 +61,7 @@ pub enum Event {
     /// The server sent us back to configuration and finished it again.
     Reconfigured(Arc<Dynamic>),
     /// ClientboundResourcePackPushPacket, in configuration or in play.
-    PackPush(cfg::ResourcePackPush),
+    PackPush(cfg::ResourcePackPush, Option<compat::Version>),
     /// ClientboundResourcePackPopPacket: one pack, or every pack.
     PackPop(Option<u128>),
     /// `show_dialog` in configuration: the dialog itself.
@@ -789,7 +789,8 @@ fn receive_play(
             play::Clientbound::KeepAlive(k) => reply(play::Serverbound::KeepAlive(k)),
             play::Clientbound::BundleDelimiter(_) => {}
             play::Clientbound::ResourcePackPush(p) => {
-                let _ = send.send(Event::PackPush(p));
+                let version = reader.compat.as_ref().map(|d| d.version);
+                let _ = send.send(Event::PackPush(p, version));
             }
             play::Clientbound::ResourcePackPop(p) => {
                 let _ = send.send(Event::PackPop(p.id));
@@ -909,7 +910,8 @@ fn configure(
             }
             // The game answers: it may prompt the player first.
             cfg::Clientbound::ResourcePackPush(p) => {
-                let _ = send.send(Event::PackPush(p));
+                let version = reader.compat.as_ref().map(|d| d.version);
+                let _ = send.send(Event::PackPush(p, version));
             }
             cfg::Clientbound::ResourcePackPop(p) => {
                 let _ = send.send(Event::PackPop(p.id));
@@ -1172,7 +1174,9 @@ mod tests {
     /// socket before the test server starts reading a login handshake.
     fn accept_after_status(listener: &std::net::TcpListener) -> std::net::TcpStream {
         let (probe, _) = listener.accept().unwrap();
-        probe.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut probe = Connection::from_stream(probe).unwrap();
         let (id, body) = probe.recv().unwrap();
         let handshake::Serverbound::Intention(status) =

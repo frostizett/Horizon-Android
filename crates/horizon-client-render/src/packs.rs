@@ -378,8 +378,7 @@ pub fn compatibility_for(meta: &serde_json::Value, current: Format) -> crate::pa
 /// Whether an `overlays.entries[]` item applies to the current format
 /// (OverlayMetadataSection: `formats` as an int, `[min, max]` or
 /// `{min_inclusive, max_inclusive}`, or `min_format`/`max_format`).
-fn overlay_applies(entry: &serde_json::Value) -> bool {
-    let current = RESOURCE_FORMAT;
+fn overlay_applies(entry: &serde_json::Value, current: Format) -> bool {
     if let (Some(min), Some(max)) = (
         format_of(&entry["min_format"]),
         format_of(&entry["max_format"]),
@@ -407,12 +406,12 @@ fn overlay_applies(entry: &serde_json::Value) -> bool {
         _ => false,
     }
 }
-fn overlays_of(meta: &serde_json::Value) -> Vec<String> {
+fn overlays_of(meta: &serde_json::Value, current: Format) -> Vec<String> {
     meta["overlays"]["entries"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|e| overlay_applies(e))
+        .filter(|e| overlay_applies(e, current))
         .filter_map(|e| e["directory"].as_str().map(str::to_owned))
         // OverlayMetadataSection's DIR_VALIDATOR: one folder of the pack, `[-_a-zA-Z0-9.]+`.
         .filter(|d| {
@@ -465,6 +464,7 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 /// A pack whose compatibility is against `format`.
 fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
+    let compatibility = compatibility_for(&meta, format);
     let (raw_description, description_style) = component_root(&meta["pack"]["description"]);
     Some(Pack {
         id,
@@ -472,9 +472,9 @@ fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Opti
         description: raw_description.resolve_legacy(),
         raw_description,
         description_style,
-        compatible: compatible(&meta),
-        compatibility: compatibility_for(&meta, format),
-        overlays: overlays_of(&meta),
+        compatible: compatibility == crate::pack_screen::Compat::Compatible,
+        compatibility,
+        overlays: overlays_of(&meta, format),
         filter: filter_of(&meta),
         source,
     })
@@ -876,6 +876,7 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
         .iter()
         // SoundManager skips a sounds.json Gson rejects, whole.
         .filter(|b| kind != Merge::Sounds || crate::sound_events::is_valid_file(b))
+        .map(|b| b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b))
         .filter_map(|b| match serde_json::from_slice(b) {
             Ok(Value::Object(m)) => Some(m),
             _ => None,
@@ -922,11 +923,17 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
 /// "World Specific Resources"; None when its `pack.mcmeta` can't be read. Its
 /// id names the file, which is named after its hash.
 pub fn server_pack(id: u128, path: &Path) -> Option<Pack> {
+    server_pack_for(id, path, RESOURCE_FORMAT)
+}
+
+/// A server can provide a common base and a different overlay for each client.
+pub fn server_pack_for(id: u128, path: &Path, format: Format) -> Option<Pack> {
     let file = path.file_name()?.to_string_lossy();
-    pack(
+    pack_for(
         format!("server/{id:032x}/{file}"),
         Text::translate("resourcePack.server.name", &[]),
         Source::Zip(path.to_path_buf()),
+        format,
     )
 }
 /// The packs to apply for an options.txt `resourcePacks` list (bottom first).
@@ -1615,7 +1622,7 @@ mod tests {
             {"formats":{"min_inclusive":97,"max_inclusive":97},"directory":"new"},
             {"min_format":97,"max_format":[97,5],"directory":"also"},
             {"formats":50,"directory":"no"}]}}"#);
-        assert_eq!(overlays_of(&meta), ["new", "also"]);
+        assert_eq!(overlays_of(&meta, RESOURCE_FORMAT), ["new", "also"]);
         // Only one plain folder of the pack, as vanilla's DIR_VALIDATOR has it.
         let meta = v(r#"{"overlays":{"entries":[
             {"formats":97,"directory":".."},
@@ -1624,7 +1631,7 @@ mod tests {
             {"formats":97,"directory":"a/b"},
             {"formats":97,"directory":"C:"},
             {"formats":97,"directory":"ok_1.21-x"}]}}"#);
-        assert_eq!(overlays_of(&meta), ["ok_1.21-x"]);
+        assert_eq!(overlays_of(&meta, RESOURCE_FORMAT), ["ok_1.21-x"]);
         let base = std::env::temp_dir().join(format!("horizon-packs-ov-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let vanilla = base.join("vanilla");

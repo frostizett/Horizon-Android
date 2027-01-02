@@ -8,6 +8,9 @@ fn main() {}
 use horizon_client::*;
 
 #[cfg(test)]
+#[path = "../src/android_resources.rs"]
+mod android_resources;
+#[cfg(test)]
 #[path = "../src/chunk_io.rs"]
 mod chunk_io;
 #[cfg(test)]
@@ -41,11 +44,11 @@ mod official_install;
 #[path = "../src/resource_install.rs"]
 mod resource_install;
 #[cfg(test)]
-#[path = "../src/android_resources.rs"]
-mod android_resources;
-#[cfg(test)]
-#[path = "../src/android/version_layout.rs"]
-mod version_layout;
+#[path = "../src/server_packs.rs"]
+mod server_packs;
 #[cfg(test)]
 #[path = "../src/ui_theme.rs"]
 mod ui_theme;
+#[cfg(test)]
+#[path = "../src/android/version_layout.rs"]
+mod version_layout;

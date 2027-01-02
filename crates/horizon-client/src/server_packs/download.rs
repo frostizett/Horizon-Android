@@ -24,17 +24,34 @@ const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `createDownloadHeaders`: who is downloading, with which game.
 pub fn headers(name: &str, uuid: u128) -> Vec<(&'static str, String)> {
-    use horizon_core::version::{RESOURCE_PACK_FORMAT, VANILLA_VERSION, VERSION_ID};
+    headers_for(name, uuid, crate::official_install::versions::NATIVE)
+}
+
+/// Keep HTTP and overlay selection on the same release as the handshake.
+pub fn headers_for(
+    name: &str,
+    uuid: u128,
+    release: crate::official_install::versions::Release,
+) -> Vec<(&'static str, String)> {
+    let (major, minor) = release.pack_format();
+    let pack_format = if major <= 64 {
+        major.to_string()
+    } else {
+        format!("{major}.{minor}")
+    };
+    let version = release.id;
+    let version_id = if release.protocol.is_none() {
+        horizon_core::version::VERSION_ID
+    } else {
+        version
+    };
     vec![
         ("X-Minecraft-Username", name.to_owned()),
         ("X-Minecraft-UUID", format!("{uuid:032x}")),
-        ("X-Minecraft-Version", VANILLA_VERSION.to_owned()),
-        ("X-Minecraft-Version-ID", VERSION_ID.to_owned()),
-        (
-            "X-Minecraft-Pack-Format",
-            format!("{}.{}", RESOURCE_PACK_FORMAT.0, RESOURCE_PACK_FORMAT.1),
-        ),
-        ("User-Agent", format!("Minecraft Java/{VANILLA_VERSION}")),
+        ("X-Minecraft-Version", version.to_owned()),
+        ("X-Minecraft-Version-ID", version_id.to_owned()),
+        ("X-Minecraft-Pack-Format", pack_format),
+        ("User-Agent", format!("Minecraft Java/{version}")),
     ]
 }
 
@@ -49,7 +66,40 @@ pub enum Progress {
     /// `downloadedBytes`: what this request has written so far.
     Bytes(u64),
     /// `requestFinished`: whether it succeeded.
-    RequestFinished(bool),
+    RequestFinished(Result<(), Failure>),
+}
+
+/// URL-free diagnostics. The server may use a signed path or query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Http(u16),
+    Network(ureq::ErrorKind),
+    Io(io::ErrorKind),
+    TooLarge,
+    HashMismatch,
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::FileTooLarge => Self::TooLarge,
+            kind => Self::Io(kind),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(code) => write!(f, "HTTP {code}"),
+            Self::Network(kind) => write!(f, "network: {kind:?}"),
+            Self::Io(kind) => write!(f, "I/O: {kind:?}"),
+            Self::TooLarge => f.write_str("Filesize is bigger than maximum allowed"),
+            Self::HashMismatch => {
+                f.write_str("Hash of downloaded file did not match requested SHA-1")
+            }
+        }
+    }
 }
 
 type Job = (Vec<Request>, Vec<(&'static str, String)>, Sender<Progress>);
@@ -104,12 +154,20 @@ fn run(
     for request in requests {
         let id = horizon_protocol::crypto::uuid_string(request.id);
         let _ = progress.send(Progress::RequestStart);
-        let result = download_file(&dir.join(&id), request, headers, MAX_SIZE, progress);
-        let _ = progress.send(Progress::RequestFinished(result.is_ok()));
-        // DownloadQueue.LogEntry, its fields in the codec's order.
+        let result = download_file_within(
+            &dir.join(&id),
+            request,
+            headers,
+            MAX_SIZE,
+            progress,
+            NET_TIMEOUT,
+        );
+        let _ = progress.send(Progress::RequestFinished(
+            result.as_ref().map(|_| ()).map_err(|e| *e),
+        ));
+        // Keep signed URLs out of both the cache log and exported diagnostics.
         let mut entry = vec![
             ("id", serde_json::Value::from(id)),
-            ("url", request.url.as_str().into()),
             (
                 "time",
                 chrono::Utc::now()
@@ -123,6 +181,7 @@ fn run(
         entry.push(match &result {
             Ok(path) => match fs::metadata(path) {
                 Ok(meta) => {
+                    log::info!("Horizon: server pack ready ({} bytes)", meta.len());
                     let name = path.strip_prefix(dir).unwrap_or(path);
                     let name = name.to_string_lossy().replace('\\', "/");
                     (
@@ -133,12 +192,12 @@ fn run(
                 Err(_) => ("error", "no_access".into()),
             },
             Err(e) => {
-                log::error!("Horizon: failed to download {}: {e}", request.url);
-                ("error", "download_failed".into())
+                log::error!("Horizon: server pack download failed: {e}");
+                ("error", e.to_string().into())
             }
         });
         if let Err(e) = append_log(&dir.join("log.json"), &entry) {
-            log::error!("Horizon: failed to log download of {}: {e}", request.url);
+            log::error!("Horizon: failed to log server pack download: {e}");
         }
         match result {
             Ok(path) => batch.downloaded.push((request.id, path)),
@@ -201,6 +260,7 @@ pub fn download_file(
     progress: &Sender<Progress>,
 ) -> Result<PathBuf, String> {
     download_file_within(dir, request, headers, max_size, progress, NET_TIMEOUT)
+        .map_err(|e| e.to_string())
 }
 /// `download_file` with the connect and read timeout given.
 fn download_file_within(
@@ -210,7 +270,7 @@ fn download_file_within(
     max_size: u64,
     progress: &Sender<Progress>,
     timeout: std::time::Duration,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Failure> {
     let target = request.sha1.as_ref().map(|sha1| dir.join(sha1));
     if let (Some(target), Some(sha1)) = (&target, &request.sha1) {
         if matches(target, sha1) {
@@ -224,15 +284,13 @@ fn download_file_within(
                 target.display()
             );
         }
-        fs::remove_file(target)
-            .or_else(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })
-            .map_err(|e| format!("Failed to remove existing file {}: {e}", target.display()))?;
+        fs::remove_file(target).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
     }
     let mut call = ureq::AgentBuilder::new()
         .timeout_connect(timeout)
@@ -242,49 +300,44 @@ fn download_file_within(
     for (name, value) in headers {
         call = call.set(name, value);
     }
-    let response = call.call().map_err(|e| e.to_string())?;
+    let response = call.call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => Failure::Http(code),
+        ureq::Error::Transport(error) => Failure::Network(error.kind()),
+    })?;
     let size = response
         .header("Content-Length")
         .and_then(|v| v.trim().parse::<u64>().ok());
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir)?;
     let _ = progress.send(Progress::DownloadStart(size));
     if let Some(size) = size
         && size > max_size
     {
-        return Err(format!(
-            "Filesize is bigger than maximum allowed (file is {size}, limit is {max_size})"
-        ));
+        return Err(Failure::TooLarge);
     }
     let mut input = response.into_reader();
     let mut report = |written: u64| {
         let _ = progress.send(Progress::Bytes(written));
     };
-    match (&target, &request.sha1) {
-        (Some(target), Some(sha1)) => {
-            let actual = save_hashed(&mut input, target, max_size, &mut report)
-                .map_err(|e| e.to_string())?;
-            if &actual != sha1 {
-                return Err(format!(
-                    "Hash of downloaded file ({actual}) did not match requested ({sha1})"
-                ));
-            }
-            Ok(target.clone())
+    // Expose only complete, verified files in the cache. An interrupted or
+    // mismatched transfer must never replace a pack that is still in use.
+    let tmp = dir.join(format!("download{:016x}.tmp", rand_suffix()));
+    let result = (|| {
+        let actual = save_hashed(&mut input, &tmp, max_size, &mut report)?;
+        if let Some(expected) = &request.sha1
+            && &actual != expected
+        {
+            return Err(Failure::HashMismatch);
         }
-        _ => {
-            let tmp = dir.join(format!("download{:016x}.tmp", rand_suffix()));
-            let result = save_hashed(&mut input, &tmp, max_size, &mut report).and_then(|actual| {
-                let path = dir.join(&actual);
-                if matches(&path, &actual) {
-                    touch(&path);
-                } else {
-                    fs::rename(&tmp, &path)?;
-                }
-                Ok(path)
-            });
-            let _ = fs::remove_file(&tmp);
-            result.map_err(|e| e.to_string())
+        let path = dir.join(&actual);
+        if matches(&path, &actual) {
+            touch(&path);
+        } else {
+            fs::rename(&tmp, &path)?;
         }
-    }
+        Ok(path)
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
 }
 fn rand_suffix() -> u64 {
     use std::hash::{BuildHasher, RandomState};
@@ -309,9 +362,7 @@ fn save_hashed(
         read_so_far += n as u64;
         progress(read_so_far);
         if read_so_far > max_size {
-            return Err(io::Error::other(format!(
-                "Filesize was bigger than maximum allowed (got >= {read_so_far}, limit was {max_size})"
-            )));
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
         out.write_all(&buffer[..n])?;
         hasher.update(&buffer[..n]);
@@ -417,6 +468,113 @@ mod tests {
     }
 
     #[test]
+    fn release_headers_match_the_connection() {
+        let formats = [
+            "97.1", "75.0", "69.0", "69.0", "64", "64", "63", "55", "46", "42", "42", "34", "34",
+        ];
+        let releases = crate::official_install::versions::RELEASES;
+        assert_eq!(formats.len(), releases.len());
+        for (&release, format) in releases.iter().zip(formats) {
+            let headers = headers_for("Alex", 0xab, release);
+            let get = |name| headers.iter().find(|h| h.0 == name).unwrap().1.as_str();
+            assert_eq!(get("X-Minecraft-Pack-Format"), format);
+            assert_eq!(get("X-Minecraft-Version"), release.id);
+            assert_eq!(get("X-Minecraft-Version-ID"), release.id);
+            assert_eq!(get("User-Agent"), format!("Minecraft Java/{}", release.id));
+        }
+    }
+
+    #[test]
+    fn accepted_multiversion_pack_mounts_the_right_overlay_on_cache_hits() {
+        use crate::official_install::versions::{NATIVE, Release};
+        use crate::server_packs::{Prompt, ServerPacks, action};
+        let dir = scratch();
+        let base = dir.join("base");
+        fs::create_dir_all(base.join("assets/minecraft/font")).unwrap();
+        let mut zip = ::zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, data) in [
+            (
+                "pack.mcmeta",
+                r#"{"pack":{"pack_format":46,"description":"test"},"overlays":{"entries":[
+                {"formats":46,"directory":"legacy"},
+                {"min_format":[97,0],"max_format":[97,1],"directory":"current"}]}}"#,
+            ),
+            ("assets/example/textures/gui/hotbar.png", "common"),
+            ("legacy/assets/example/textures/font/badges.png", "legacy"),
+            ("current/assets/example/textures/font/badges.png", "current"),
+            (
+                "legacy/assets/example/font/badges.json",
+                concat!(
+                    "\u{feff}",
+                    r#"{"providers":[{"type":"space","advances":{"a":1}}]}"#
+                ),
+            ),
+            (
+                "current/assets/example/font/badges.json",
+                r#"{"providers":[{"type":"space","advances":{"a":2}}]}"#,
+            ),
+        ] {
+            zip.start_file(name, ::zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        let body = zip.finish().unwrap().into_inner();
+        let hash = sha1(&body);
+        let (url, server) = serve("200 OK", body);
+        let legacy = Release::lookup("1.21.4");
+        for (release, expected, width) in [
+            (legacy, "legacy", 1),
+            (NATIVE, "current", 2),
+            (legacy, "legacy", 1),
+        ] {
+            let mut state = ServerPacks::default();
+            state.connect(Prompt::Pending);
+            state.allow();
+            state.push(7, &url, Some(hash.clone()));
+            let tick = state.tick();
+            assert!(tick.reload.is_none());
+            assert_eq!(state.take_replies(), [(7, action::ACCEPTED)]);
+            let headers = headers_for("Alex", 0xab, release);
+            state.downloaded(run(
+                &dir.join("downloads"),
+                &tick.download,
+                &headers,
+                &channel().0,
+            ));
+            assert_eq!(state.take_replies(), [(7, action::DOWNLOADED)]);
+            let reload = state.tick().reload.unwrap();
+            let pack =
+                crate::packs::server_pack_for(7, &reload[0].1, release.pack_format()).unwrap();
+            assert_eq!(pack.overlays, [expected]);
+            let root = crate::packs::resource_root(&base, &[pack], &dir.join("cache")).unwrap();
+            let assets = root.join("assets/example");
+            assert_eq!(
+                fs::read_to_string(assets.join("textures/gui/hotbar.png")).unwrap(),
+                "common"
+            );
+            assert_eq!(
+                fs::read_to_string(assets.join("textures/font/badges.png")).unwrap(),
+                expected
+            );
+            let font: serde_json::Value =
+                serde_json::from_slice(&fs::read(assets.join("font/badges.json")).unwrap())
+                    .unwrap();
+            assert_eq!(font["providers"][0]["advances"]["a"], width);
+            assert!(state.reloaded(true).is_none());
+            assert_eq!(state.take_replies(), [(7, action::SUCCESSFULLY_LOADED)]);
+        }
+        let sent = server.join().unwrap();
+        for header in [
+            "X-Minecraft-Pack-Format: 46",
+            "X-Minecraft-Version: 1.21.4",
+            "User-Agent: Minecraft Java/1.21.4",
+        ] {
+            assert!(sent.lines().any(|line| line == header), "{sent}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_pack_lands_under_its_hash_and_is_reused_from_the_cache() {
         let dir = scratch();
         let body = b"PK pack".to_vec();
@@ -462,6 +620,7 @@ mod tests {
         };
         let err = download_file(&dir, &wrong, &[], MAX_SIZE, &channel().0).unwrap_err();
         assert!(err.contains("did not match requested"), "{err}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         server.join().unwrap();
         let dead = Request {
             id: 2,
@@ -485,7 +644,10 @@ mod tests {
             url,
             sha1: None,
         };
-        assert!(download_file(&dir, &missing, &[], MAX_SIZE, &channel().0).is_err());
+        assert_eq!(
+            download_file(&dir, &missing, &[], MAX_SIZE, &channel().0).unwrap_err(),
+            "HTTP 404"
+        );
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -556,13 +718,14 @@ mod tests {
                 Progress::RequestStart,
                 Progress::DownloadStart(Some(3)),
                 Progress::Bytes(3),
-                Progress::RequestFinished(true),
+                Progress::RequestFinished(Ok(())),
             ]
         );
         let log = fs::read_to_string(dir.join("log.json")).unwrap();
         let entry: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
         assert_eq!(entry["id"], "5b2c7a4e-1f3d-4c8b-9a6e-2d4f8b1c3e5a");
         assert_eq!(entry["file"]["size"], 3);
+        assert!(entry.get("url").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

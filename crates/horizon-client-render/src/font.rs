@@ -194,11 +194,16 @@ fn parse_hex(text: &[u8], out: &mut HashMap<u32, HexGlyph>) {
     }
 }
 fn read_json(root: &Path, path: &str) -> Option<serde_json::Value> {
-    serde_json::from_slice(&std::fs::read(root.join(path)).ok()?).ok()
+    let bytes = std::fs::read(root.join(path)).ok()?;
+    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok()
 }
 fn resource_path(id: &str, folder: &str, ext: &str) -> String {
     let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
     format!("assets/{ns}/{folder}/{}{ext}", path.trim_end_matches(ext))
+}
+fn provider_type(provider: &serde_json::Value) -> Option<&str> {
+    let name = provider["type"].as_str()?;
+    Some(name.strip_prefix("minecraft:").unwrap_or(name))
 }
 /// Providers of a font definition with references expanded, in order, with
 /// their `filter` objects.
@@ -210,7 +215,7 @@ fn providers(root: &Path, id: &str, depth: u32, out: &mut Vec<serde_json::Value>
         return;
     };
     for p in def["providers"].as_array().into_iter().flatten() {
-        if p["type"] == "reference" {
+        if provider_type(p) == Some("reference") {
             let mut nested = Vec::new();
             providers(root, p["id"].as_str().unwrap_or(""), depth + 1, &mut nested);
             for mut n in nested {
@@ -292,7 +297,13 @@ fn load_bitmap(
         .flatten()
         .filter_map(|r| r.as_str().map(|s| s.chars().collect()))
         .collect();
-    if rows.is_empty() || rows[0].is_empty() {
+    // A malformed optional sheet must not abort the entire resource reload.
+    if rows.is_empty()
+        || rows[0].is_empty()
+        || rows[0].len() > sw as usize
+        || rows.len() > sh as usize
+        || rows.iter().any(|row| row.len() != rows[0].len())
+    {
         return out;
     }
     let cell_w = sw / rows[0].len() as u32;
@@ -633,7 +644,7 @@ impl Font {
         providers(&self.root, id, 0, &mut all);
         let providers = all
             .iter()
-            .filter_map(|p| match p["type"].as_str()? {
+            .filter_map(|p| match provider_type(p)? {
                 "space" => Some(Provider::Space(
                     p["advances"]
                         .as_object()
@@ -1301,6 +1312,28 @@ mod tests {
         assert!(texels.iter().all(|t| t.iter().all(|v| *v == t[0])));
         assert!(texels.iter().all(|t| t[0] == 0 || t[0] >= 25));
         assert!(texels.iter().any(|t| t[0] == 255));
+    }
+
+    #[test]
+    fn server_font_references_load_icons_and_spacing() {
+        let sheet = png(8, 8, |x, _| x < 3);
+        let root = root("server-icons", &[
+            ("assets/minecraft/font/default.json", br#"{"providers":[{"type":"minecraft:reference","id":"example:icons"}]}"#),
+            ("assets/example/font/icons.json", br#"{"providers":[
+                {"type":"bitmap","file":"example:badges/rank.png","ascent":7,"chars":["a","abc"]},
+                {"type":"minecraft:bitmap","file":"example:badges/rank.png","ascent":7,"chars":["\ue215"]},
+                {"type":"minecraft:space","advances":{"\ue216":-2}}]}"#),
+            ("assets/example/textures/badges/rank.png", &sheet),
+        ]);
+        let font = load(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let mut style = Style::color(0x55aaff);
+        style.font = Some("example:icons".into());
+        let icon = '\u{e215}';
+        assert_eq!(font.glyph_styled(icon, &style).advance, 4.0);
+        assert!(font.glyph(icon).rect.is_some());
+        assert_eq!(font.glyph('\u{e216}').advance, -2.0);
+        assert!(!font.take_patches().is_empty());
     }
 
     #[test]

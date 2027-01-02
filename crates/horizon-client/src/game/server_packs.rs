@@ -8,7 +8,9 @@ use horizon_client::{
     Result,
     confirm_screen::Confirm,
     hud::{HudAtlas, HudBatch},
-    java_text, multiplayer, packs,
+    java_text, multiplayer,
+    official_install::versions,
+    packs,
     scoreboard::{comp_text, tag_to_json},
     server_packs::{Prompt, ServerPacks, action, download, parse_sha1, valid_url},
     text::{Text, named_color},
@@ -68,11 +70,20 @@ impl PackPrompt {
 }
 
 impl ServerPackState {
+    fn notify(&mut self, message: String) {
+        let title = "Ресурспак сервера".to_owned();
+        match self.result.as_mut() {
+            Some(toast) => toast.reset(title, Some(message)),
+            None => self.result = Some(SystemToast::new(title, Some(message))),
+        }
+    }
+
     /// The `ToastManager` slots the download toasts hold.
     pub(super) fn toast_slots(&self) -> impl Iterator<Item = usize> + '_ {
         self.notifiers
             .iter()
             .filter_map(|n| n.toast.as_ref())
+            .chain(self.result.as_ref())
             .chain(self.load_fail.as_ref())
             .chain(self.chunk_io.iter().flatten())
             .filter_map(|t| t.slot)
@@ -90,6 +101,10 @@ pub(super) struct ServerPackState {
     pub(super) address: Option<String>,
     /// The account the downloads are made for (the download headers).
     user: (String, u128),
+    /// The release negotiated with this server, including Auto connections.
+    release: Option<versions::Release>,
+    /// Visible result even for a verified cache hit or an immediate rejection.
+    result: Option<SystemToast>,
     /// The packs loaded on top of the player's own, bottom first.
     pub(super) active: Vec<packs::Pack>,
     /// The download batches' notifiers, oldest first.
@@ -109,6 +124,7 @@ struct PackNotifier {
     count: usize,
     /// `failCount`.
     failed: usize,
+    failure: Option<download::Failure>,
     /// `totalBytes`: the Content-Length of the request in flight.
     size: Option<u64>,
     /// The bytes it has written so far: none before the first response.
@@ -124,6 +140,7 @@ impl PackNotifier {
             total,
             count: 0,
             failed: 0,
+            failure: None,
             size: None,
             bytes: None,
             done: false,
@@ -142,6 +159,8 @@ impl PackNotifier {
             changed |= match event {
                 download::Progress::RequestStart => {
                     self.count += 1;
+                    self.size = None;
+                    self.bytes = None;
                     true
                 }
                 download::Progress::DownloadStart(size) => {
@@ -153,8 +172,11 @@ impl PackNotifier {
                     self.bytes = Some(bytes);
                     true
                 }
-                download::Progress::RequestFinished(ok) => {
-                    self.failed += usize::from(!ok);
+                download::Progress::RequestFinished(result) => {
+                    if let Err(failure) = result {
+                        self.failed += 1;
+                        self.failure = Some(failure);
+                    }
                     self.done = self.count == self.total;
                     // Every pack came: forceHide; else the failure title.
                     hide |= self.done && self.failed == 0;
@@ -180,7 +202,19 @@ impl PackNotifier {
     fn text(&self) -> (Text, Option<Text>) {
         if self.done && self.failed > 0 {
             let failed = Text::tr("download.pack.failed", &[&self.failed, &self.total]);
-            return (failed, None);
+            let reason = self.failure.map(|error| {
+                use download::Failure;
+                Text::literal(match error {
+                    Failure::Http(code) => format!("HTTP {code}"),
+                    Failure::Network(_) => "Ошибка сети".into(),
+                    Failure::Io(std::io::ErrorKind::TimedOut) => "Время ожидания истекло".into(),
+                    Failure::Io(std::io::ErrorKind::StorageFull) => "Нет места".into(),
+                    Failure::Io(_) => "Ошибка ввода-вывода".into(),
+                    Failure::TooLarge => "Пак слишком большой".into(),
+                    Failure::HashMismatch => "Не совпал SHA-1".into(),
+                })
+            });
+            return (failed, reason);
         }
         let title = Text::tr("download.pack.title", &[&self.count, &self.total]);
         let message = self.bytes.map(|bytes| match self.size {
@@ -231,6 +265,8 @@ impl Game<'_> {
     pub(super) fn server_packs_connect(&mut self, address: Option<&str>, user: (String, u128)) {
         let state = &mut self.server_packs;
         state.user = user;
+        state.release = None;
+        state.result = None;
         state.prompt = None;
         state.notifiers.clear();
         let Some(address) = address else {
@@ -253,11 +289,17 @@ impl Game<'_> {
     }
 
     /// `handleResourcePackPush`.
-    pub(super) fn handle_pack_push(&mut self, p: ResourcePackPush) {
+    pub(super) fn handle_pack_push(
+        &mut self,
+        p: ResourcePackPush,
+        version: Option<horizon_protocol::compat::Version>,
+    ) {
         if !valid_url(&p.url) {
+            self.server_packs.notify("Неверная ссылка".into());
             self.send_pack_status(p.id, action::INVALID_URL);
             return;
         }
+        self.server_packs.release = Some(versions::for_connection(version));
         let setting = self.server_setting();
         let prompt = Prompt::for_server(setting);
         if prompt != Prompt::Pending && (!p.required || prompt != Prompt::Declined) {
@@ -375,8 +417,22 @@ impl Game<'_> {
                 self.start_pack_reload(&load);
             }
         }
+        let mut result = None;
         for (id, status) in self.server_packs.packs.take_replies() {
             self.send_pack_status(id, status);
+            // Recovery may also report older packs as loaded. Keep the error visible.
+            match status {
+                action::FAILED_RELOAD => result = Some("Ошибка применения".to_owned()),
+                action::SUCCESSFULLY_LOADED if result.is_none() => {
+                    let release = self.server_packs.release.unwrap_or(versions::NATIVE);
+                    result = Some(format!("Применён • {}", release.id));
+                }
+                _ => {}
+            }
+        }
+        if let Some(message) = result {
+            log::info!("Horizon: server pack: {message}");
+            self.server_packs.notify(message);
         }
     }
     fn start_pack_downloads(&mut self, requests: Vec<horizon_client::server_packs::Request>) {
@@ -393,7 +449,9 @@ impl Game<'_> {
                     let (progress, events) = std::sync::mpsc::channel();
                     for _ in &requests {
                         let _ = progress.send(download::Progress::RequestStart);
-                        let _ = progress.send(download::Progress::RequestFinished(false));
+                        let _ = progress.send(download::Progress::RequestFinished(Err(
+                            download::Failure::Io(e.kind()),
+                        )));
                     }
                     state
                         .notifiers
@@ -407,7 +465,14 @@ impl Game<'_> {
                 }
             }
         }
-        let headers = download::headers(&state.user.0, state.user.1);
+        let release = state.release.unwrap_or(versions::NATIVE);
+        log::info!(
+            "Horizon: requesting {} server pack(s) for {} format {:?}",
+            requests.len(),
+            release.id,
+            release.pack_format()
+        );
+        let headers = download::headers_for(&state.user.0, state.user.1, release);
         let (progress, events) = std::sync::mpsc::channel();
         state
             .notifiers
@@ -421,9 +486,14 @@ impl Game<'_> {
     /// `LoadingOverlay`); `drive_pack_reload` applies it. A pack with no
     /// readable `pack.mcmeta` fails the reload at once, as `onFailure`.
     fn start_pack_reload(&mut self, load: &[(u128, PathBuf)]) {
+        let format = self
+            .server_packs
+            .release
+            .unwrap_or(versions::NATIVE)
+            .pack_format();
         let server: Option<Vec<_>> = load
             .iter()
-            .map(|(id, path)| packs::server_pack(*id, path))
+            .map(|(id, path)| packs::server_pack_for(*id, path, format))
             .collect();
         let Some(server) = server else {
             log::warn!("Horizon: invalid pack metadata in a server pack, ignoring all");
@@ -506,6 +576,7 @@ impl Game<'_> {
             .notifiers
             .iter_mut()
             .map(|n| &mut n.toast)
+            .chain(std::iter::once(&mut packs.result))
             .chain(std::iter::once(&mut packs.load_fail))
             .chain(packs.chunk_io.iter_mut())
         {
@@ -595,7 +666,7 @@ mod tests {
     fn a_failed_pack_turns_the_toast_into_the_failure_count() {
         let events = [
             RequestStart,
-            RequestFinished(false),
+            RequestFinished(Err(download::Failure::Http(403))),
             RequestStart,
             DownloadStart(Some(3)),
             Bytes(3),
@@ -608,7 +679,7 @@ mod tests {
         assert!(n.poll());
         // Not the last request yet: still downloading.
         assert_eq!(texts(&n).0["translate"], "download.pack.title");
-        send.send(RequestFinished(true)).unwrap();
+        send.send(RequestFinished(Ok(()))).unwrap();
         drop(send);
         assert!(n.poll(), "the failure toast stays until it slides out");
         let (title, message) = texts(&n);
@@ -616,7 +687,8 @@ mod tests {
             title,
             serde_json::json!({"translate": "download.pack.failed", "with": [1, 2]})
         );
-        assert_eq!(message, None);
+        assert_eq!(n.text().1.unwrap().plain(), "HTTP 403");
+        assert!(message.is_some());
     }
 
     #[test]

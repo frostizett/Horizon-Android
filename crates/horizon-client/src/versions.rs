@@ -54,6 +54,21 @@ impl Release {
             .unwrap_or(NATIVE)
     }
 
+    /// Resource pack versions in the release manifests (not data pack versions).
+    pub fn pack_format(self) -> (i64, i64) {
+        match self.protocol {
+            Some(767) => (34, 0),
+            Some(768) => (42, 0),
+            Some(769) => (46, 0),
+            Some(770) => (55, 0),
+            Some(771) => (63, 0),
+            Some(772) => (64, 0),
+            Some(773) => (69, 0),
+            Some(774) => (75, 0),
+            _ => horizon_core::version::RESOURCE_PACK_FORMAT,
+        }
+    }
+
     fn root(self, home: &Path) -> PathBuf {
         home.join(".local/horizon-versions").join(self.id)
     }
@@ -266,6 +281,23 @@ pub fn active_protocol() -> Option<i64> {
         .and_then(|(r, _)| r.protocol)
 }
 
+/// Auto can negotiate a legacy connection without a selected JAR. Retain the
+/// selected patch for shared protocol IDs, otherwise use their newest patch.
+pub fn for_connection(version: Option<horizon_protocol::compat::Version>) -> Release {
+    let Some(version) = version else {
+        return NATIVE;
+    };
+    let protocol = Some(i64::from(version.protocol()));
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(r, _)| *r)
+        .filter(|r| r.protocol == protocol)
+        .or_else(|| RELEASES.iter().copied().find(|r| r.protocol == protocol))
+        .unwrap_or(NATIVE)
+}
+
 pub fn active_pack() -> Option<crate::packs::Pack> {
     ACTIVE
         .lock()
@@ -444,6 +476,15 @@ mod tests {
         assert!(active_protocol().is_none());
         activate(home, target)?;
         assert_eq!(active_protocol(), Some(767));
+        assert_eq!(
+            for_connection(horizon_protocol::compat::Version::from_status(767)),
+            target
+        );
+        assert_eq!(
+            for_connection(horizon_protocol::compat::Version::from_status(769)).id,
+            "1.21.4"
+        );
+        assert_eq!(for_connection(None), NATIVE);
         let base = home.join("base");
         fs::create_dir_all(base.join("assets/minecraft/textures/block"))?;
         fs::create_dir_all(base.join("assets/minecraft/shaders/core"))?;

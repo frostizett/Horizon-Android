@@ -1853,7 +1853,7 @@ impl Game<'_> {
                         r.transfer = Some(format!("{host}:{port}"));
                     }
                 }
-                Event::PackPush(p) => self.handle_pack_push(p),
+                Event::PackPush(p, version) => self.handle_pack_push(p, version),
                 Event::PackPop(id) => self.handle_pack_pop(id),
                 Event::ServerLinks(links) => {
                     if let Some(r) = self.remote.as_mut() {
