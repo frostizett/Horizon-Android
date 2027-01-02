@@ -105,6 +105,8 @@ pub(super) struct ServerPackState {
     release: Option<versions::Release>,
     /// Visible result even for a verified cache hit or an immediate rejection.
     result: Option<SystemToast>,
+    /// Retain the first failed stage through the fallback reload.
+    pub(super) reload_error: Option<&'static str>,
     /// The packs loaded on top of the player's own, bottom first.
     pub(super) active: Vec<packs::Pack>,
     /// The download batches' notifiers, oldest first.
@@ -125,6 +127,7 @@ struct PackNotifier {
     /// `failCount`.
     failed: usize,
     failure: Option<download::Failure>,
+    retrying: bool,
     /// `totalBytes`: the Content-Length of the request in flight.
     size: Option<u64>,
     /// The bytes it has written so far: none before the first response.
@@ -141,6 +144,7 @@ impl PackNotifier {
             count: 0,
             failed: 0,
             failure: None,
+            retrying: false,
             size: None,
             bytes: None,
             done: false,
@@ -159,11 +163,17 @@ impl PackNotifier {
             changed |= match event {
                 download::Progress::RequestStart => {
                     self.count += 1;
+                    self.retrying = false;
                     self.size = None;
                     self.bytes = None;
                     true
                 }
+                download::Progress::Retrying400 => {
+                    self.retrying = true;
+                    true
+                }
                 download::Progress::DownloadStart(size) => {
+                    self.retrying = false;
                     self.size = size;
                     self.bytes = Some(0);
                     true
@@ -206,6 +216,8 @@ impl PackNotifier {
                 use download::Failure;
                 Text::literal(match error {
                     Failure::Http(code) => format!("HTTP {code}"),
+                    Failure::RejectedTwice(hint) => hint.message().into(),
+                    Failure::ErrorPage => "Вместо ZIP пришла страница".into(),
                     Failure::Network(_) => "Ошибка сети".into(),
                     Failure::Io(std::io::ErrorKind::TimedOut) => "Время ожидания истекло".into(),
                     Failure::Io(std::io::ErrorKind::StorageFull) => "Нет места".into(),
@@ -217,6 +229,9 @@ impl PackNotifier {
             return (failed, reason);
         }
         let title = Text::tr("download.pack.title", &[&self.count, &self.total]);
+        if self.retrying {
+            return (title, Some(Text::literal("HTTP 400 • повтор 2/2")));
+        }
         let message = self.bytes.map(|bytes| match self.size {
             Some(size) if size > 0 => {
                 Text::tr("download.pack.progress.percent", &[&(bytes * 100 / size)])
@@ -267,6 +282,7 @@ impl Game<'_> {
         state.user = user;
         state.release = None;
         state.result = None;
+        state.reload_error = None;
         state.prompt = None;
         state.notifiers.clear();
         let Some(address) = address else {
@@ -422,7 +438,14 @@ impl Game<'_> {
             self.send_pack_status(id, status);
             // Recovery may also report older packs as loaded. Keep the error visible.
             match status {
-                action::FAILED_RELOAD => result = Some("Ошибка применения".to_owned()),
+                action::FAILED_RELOAD => {
+                    result = Some(
+                        self.server_packs
+                            .reload_error
+                            .unwrap_or("Сбой перезагрузки")
+                            .to_owned(),
+                    );
+                }
                 action::SUCCESSFULLY_LOADED if result.is_none() => {
                     let release = self.server_packs.release.unwrap_or(versions::NATIVE);
                     result = Some(format!("Применён • {}", release.id));
@@ -431,12 +454,16 @@ impl Game<'_> {
             }
         }
         if let Some(message) = result {
+            self.server_packs.reload_error = None;
             log::info!("Horizon: server pack: {message}");
             self.server_packs.notify(message);
         }
     }
     fn start_pack_downloads(&mut self, requests: Vec<horizon_client::server_packs::Request>) {
         let state = &mut self.server_packs;
+        // A notification about a previous pack must not look like a second
+        // error on a download that has not even finished yet.
+        state.result = None;
         if state.queue.is_none() {
             let dir = std::env::current_dir()
                 .unwrap_or_default()
@@ -491,18 +518,29 @@ impl Game<'_> {
             .release
             .unwrap_or(versions::NATIVE)
             .pack_format();
-        let server: Option<Vec<_>> = load
-            .iter()
-            .map(|(id, path)| packs::server_pack_for(*id, path, format))
-            .collect();
-        let Some(server) = server else {
-            log::warn!("Horizon: invalid pack metadata in a server pack, ignoring all");
-            self.finish_pack_reload(false);
-            return;
-        };
+        let mut server = Vec::with_capacity(load.len());
+        for (id, path) in load {
+            match packs::checked_server_pack(*id, path, format) {
+                Ok(pack) => server.push(pack),
+                Err(stage) => {
+                    use packs::ServerPackError::*;
+                    log::warn!("Horizon: server pack failed at {stage:?}");
+                    self.server_packs.reload_error.get_or_insert(match stage {
+                        Archive => "ZIP не читается",
+                        MissingMetadata => "Нет pack.mcmeta",
+                        InvalidMetadata => "Ошибка pack.mcmeta",
+                    });
+                    self.finish_pack_reload(false);
+                    return;
+                }
+            }
+        }
         self.server_packs.active = server;
         if let Err(e) = self.spawn_pack_reload(ReloadKind::Server) {
             log::error!("Horizon: could not start the pack reload worker: {e}");
+            self.server_packs
+                .reload_error
+                .get_or_insert("Сбой запуска загрузки");
             self.finish_pack_reload(false);
         }
     }
@@ -641,6 +679,25 @@ mod tests {
     fn texts(n: &PackNotifier) -> (serde_json::Value, Option<serde_json::Value>) {
         let (title, message) = n.text();
         (title.component(), message.map(|m| m.component()))
+    }
+
+    #[test]
+    fn retrying_does_not_increment_the_pack_count_and_shows_the_final_reason() {
+        let n = notifier(1, &[RequestStart, Retrying400]);
+        assert_eq!(texts(&n).0["with"], serde_json::json!([1, 1]));
+        assert_eq!(n.text().1.unwrap().plain(), "HTTP 400 • повтор 2/2");
+        let n = notifier(
+            1,
+            &[
+                RequestStart,
+                Retrying400,
+                RequestFinished(Err(download::Failure::RejectedTwice(
+                    download::BadRequest::Unknown,
+                ))),
+            ],
+        );
+        assert_eq!(texts(&n).0["with"], serde_json::json!([1, 1]));
+        assert_eq!(n.text().1.unwrap().plain(), "HTTP 400 • 2 попытки");
     }
 
     #[test]

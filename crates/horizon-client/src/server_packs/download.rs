@@ -52,7 +52,72 @@ pub fn headers_for(
         ("X-Minecraft-Version-ID", version_id.to_owned()),
         ("X-Minecraft-Pack-Format", pack_format),
         ("User-Agent", format!("Minecraft Java/{version}")),
+        // HttpURLConnection adds these even when they aren't in the game map.
+        ("Accept", "*/*".into()),
+        ("Connection", "keep-alive".into()),
     ]
+}
+
+/// Only fixed categories leave the network worker. Responses can echo the
+/// complete request including a temporary download token or the player's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadRequest {
+    Unknown,
+    Expired,
+    Version,
+    Profile,
+    Address,
+}
+
+impl BadRequest {
+    fn from_response(response: ureq::Response) -> Self {
+        // Read at most one small buffer, and only from a bounded error body.
+        let len = response
+            .header("Content-Length")
+            .and_then(|v| v.parse::<usize>().ok());
+        if !matches!(len, Some(1..=8192)) {
+            return Self::Unknown;
+        }
+        let mut bytes = [0; 2048];
+        let count = response.into_reader().read(&mut bytes).unwrap_or(0);
+        let text = String::from_utf8_lossy(&bytes[..count]).to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+        if has(&["expired", "истек", "просроч"]) {
+            Self::Expired
+        } else if has(&[
+            "unsupported version",
+            "invalid version",
+            "minecraft-version",
+            "pack format",
+            "pack_format",
+            "верси",
+        ]) {
+            Self::Version
+        } else if has(&["uuid", "username", "player name", "player id"]) {
+            Self::Profile
+        } else if has(&[
+            "invalid url",
+            "invalid request target",
+            "invalid uri",
+            "malformed url",
+            "bad query",
+            "invalid parameter",
+        ]) {
+            Self::Address
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Expired => "HTTP 400 • ссылка истекла",
+            Self::Version => "HTTP 400 • версия",
+            Self::Profile => "HTTP 400 • профиль",
+            Self::Address => "HTTP 400 • адрес",
+            Self::Unknown => "HTTP 400 • 2 попытки",
+        }
+    }
 }
 
 /// `HttpUtil.DownloadProgressListener`, on the channel a batch was given.
@@ -60,6 +125,8 @@ pub fn headers_for(
 pub enum Progress {
     /// `requestStart`: the batch's next request begins.
     RequestStart,
+    /// Retry this same request. It is still one pack in the batch.
+    Retrying400,
     /// `downloadStart`: the response came, with its Content-Length if it
     /// said one.
     DownloadStart(Option<u64>),
@@ -73,6 +140,8 @@ pub enum Progress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Http(u16),
+    RejectedTwice(BadRequest),
+    ErrorPage,
     Network(ureq::ErrorKind),
     Io(io::ErrorKind),
     TooLarge,
@@ -92,6 +161,8 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(code) => write!(f, "HTTP {code}"),
+            Self::RejectedTwice(hint) => write!(f, "HTTP 400 twice ({hint:?})"),
+            Self::ErrorPage => f.write_str("Received an error page instead of a ZIP"),
             Self::Network(kind) => write!(f, "network: {kind:?}"),
             Self::Io(kind) => write!(f, "I/O: {kind:?}"),
             Self::TooLarge => f.write_str("Filesize is bigger than maximum allowed"),
@@ -249,6 +320,63 @@ fn touch(path: &Path) {
         .and_then(|f| f.set_modified(SystemTime::now()));
 }
 
+/// Start with the vanilla request. Some file endpoints reject game-specific
+/// metadata. On a plain 400, try one file GET with the same signed URL and
+/// User-Agent. Never retry authentication failures, throttling or a bad hash.
+fn get_pack(
+    request: &Request,
+    headers: &[(&'static str, String)],
+    timeout: std::time::Duration,
+    progress: &Sender<Progress>,
+) -> Result<ureq::Response, Failure> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .build();
+    let get = |plain: bool| {
+        let mut call = agent.get(&request.url);
+        for (name, value) in headers {
+            if plain && name.starts_with("X-Minecraft-") {
+                continue;
+            }
+            call = call.set(name, value);
+        }
+        if plain {
+            call = call
+                .set(
+                    "Accept",
+                    "application/zip, application/octet-stream, */*;q=0.1",
+                )
+                .set("Connection", "close");
+        }
+        call.call()
+    };
+    let result = match get(false) {
+        Err(ureq::Error::Status(400, response))
+            if headers.iter().any(|(key, _)| *key == "X-Minecraft-Version")
+                && response.header("Retry-After").is_none()
+                && response.header("WWW-Authenticate").is_none() =>
+        {
+            drop(response);
+            let _ = progress.send(Progress::Retrying400);
+            log::info!("Horizon: pack HTTP 400, retrying once without game metadata");
+            match get(true) {
+                Err(ureq::Error::Status(400, second)) => {
+                    return Err(Failure::RejectedTwice(BadRequest::from_response(second)));
+                }
+                other => other,
+            }
+        }
+        other => other,
+    };
+    match result {
+        Ok(response) if response.status() == 200 => Ok(response),
+        Ok(response) => Err(Failure::Http(response.status())),
+        Err(ureq::Error::Status(code, _)) => Err(Failure::Http(code)),
+        Err(ureq::Error::Transport(error)) => Err(Failure::Network(error.kind())),
+    }
+}
+
 /// `HttpUtil.downloadFile`: into `<dir>/<SHA-1>`. With a hash the cached file
 /// is used when it matches, and a download that does not is an error;
 /// without one the file is named after the hash of what came.
@@ -292,29 +420,27 @@ fn download_file_within(
             }
         })?;
     }
-    let mut call = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .build()
-        .get(&request.url);
-    for (name, value) in headers {
-        call = call.set(name, value);
-    }
-    let response = call.call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => Failure::Http(code),
-        ureq::Error::Transport(error) => Failure::Network(error.kind()),
-    })?;
+    let response = get_pack(request, headers, timeout, progress)?;
+    let gzip = response
+        .header("Content-Encoding")
+        .is_some_and(|s| s.eq_ignore_ascii_case("gzip"));
     let size = response
         .header("Content-Length")
         .and_then(|v| v.trim().parse::<u64>().ok());
     fs::create_dir_all(dir)?;
-    let _ = progress.send(Progress::DownloadStart(size));
+    // Content-Length describes the compressed HTTP body. The limit and hash
+    // also apply to the decoded ZIP, and progress must count the same bytes.
+    let _ = progress.send(Progress::DownloadStart(if gzip { None } else { size }));
     if let Some(size) = size
         && size > max_size
     {
         return Err(Failure::TooLarge);
     }
-    let mut input = response.into_reader();
+    let mut input: Box<dyn Read> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(response.into_reader()))
+    } else {
+        response.into_reader()
+    };
     let mut report = |written: u64| {
         let _ = progress.send(Progress::Bytes(written));
     };
@@ -327,6 +453,22 @@ fn download_file_within(
             && &actual != expected
         {
             return Err(Failure::HashMismatch);
+        }
+        // A CDN can return an HTML login or a JSON error with HTTP 200.
+        // Never cache these or tell the game to mount them as ZIP archives.
+        if request.sha1.is_none() {
+            let mut prefix = [0; 128];
+            let count = fs::File::open(&tmp)?.read(&mut prefix)?;
+            let start = prefix[..count]
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&prefix[..count]);
+            if start
+                .trim_ascii_start()
+                .first()
+                .is_none_or(|b| matches!(b, b'<' | b'{' | b'['))
+            {
+                return Err(Failure::ErrorPage);
+            }
         }
         let path = dir.join(&actual);
         if matches(&path, &actual) {
@@ -465,6 +607,252 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("horizon-packs-{:016x}", rand_suffix()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn offline_263_get_matches_java_25_and_preserves_the_signed_query() {
+        let dir = scratch();
+        let (url, server) = serve("200 OK", b"test".to_vec());
+        let target = "/packs/base%2fitem.zip?test=a%2Bb%3D&h=A+B%26C&z=2&z=1";
+        let url = format!("{}{target}", &url[..url.rfind('/').unwrap()]);
+        let request = Request {
+            id: 1,
+            url,
+            sha1: None,
+        };
+        let uuid = horizon_protocol::crypto::offline_uuid("Alex123");
+        download_file(
+            &dir,
+            &request,
+            &headers("Alex123", uuid),
+            MAX_SIZE,
+            &channel().0,
+        )
+        .unwrap();
+        let sent = server.join().unwrap();
+        // Captured from Java 25's HttpURLConnection with the 26.3 headers.
+        assert_eq!(
+            sent.lines().next(),
+            Some(format!("GET {target} HTTP/1.1").as_str())
+        );
+        for header in [
+            "X-Minecraft-Username: Alex123",
+            "X-Minecraft-UUID: 00e3cd56cea23d56b7613cbc6c9be7f1",
+            "X-Minecraft-Version: 26.3",
+            "X-Minecraft-Version-ID: 26.3",
+            "X-Minecraft-Pack-Format: 97.1",
+            "User-Agent: Minecraft Java/26.3",
+            "Accept: */*",
+            "Connection: keep-alive",
+        ] {
+            assert_eq!(sent.lines().filter(|l| *l == header).count(), 1, "{sent}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One CDN path, two independent GETs. The link is opaque to the client.
+    fn rejecting_cdn(
+        second: &'static str,
+        extra: &'static str,
+        body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/a%2fb.zip?ticket=redacted%2B%3D&dup=a&dup=b",
+            listener.local_addr().unwrap()
+        );
+        let task = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, headers, data) in [
+                ("400 Bad Request", "", b"bad metadata".as_slice()),
+                (second, extra, body.as_slice()),
+            ] {
+                let (mut client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut buf = [0; 512];
+                    let n = client.read(&mut buf).unwrap();
+                    assert_ne!(n, 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                write!(
+                    client,
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                )
+                .unwrap();
+                let _ = client.write_all(data);
+            }
+            requests
+        });
+        (url, task)
+    }
+
+    #[test]
+    fn one_400_retry_preserves_the_link_checks_decoded_bytes_and_mounts_the_pack() {
+        use crate::server_packs::{Prompt, ServerPacks, action};
+        let dir = scratch();
+        let mut zip = ::zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, data) in [
+            (
+                "Pack/pack.mcmeta",
+                r#"{"pack":{"description":"test","pack_format":34},"overlays":{"entries":[{"directory":"new","min_format":97,"max_format":97}]}}"#,
+            ),
+            ("Pack/assets/example/textures/item/test.png", "legacy"),
+            ("Pack/new/assets/example/textures/item/test.png", "new"),
+        ] {
+            zip.start_file(name, ::zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&bytes).unwrap();
+        let (url, srv) =
+            rejecting_cdn("200 OK", "Content-Encoding: gzip\r\n", gz.finish().unwrap());
+        let mut state = ServerPacks::default();
+        state.connect(Prompt::Pending);
+        state.allow();
+        state.push(7, &url, Some(sha1(&bytes)));
+        let tick = state.tick();
+        let (send, receive) = channel();
+        let batch = run(&dir, &tick.download, &headers("Alex123", 0x1234), &send);
+        let requests = srv.join().unwrap();
+        assert_eq!(requests[0].lines().next(), requests[1].lines().next());
+        assert!(requests[0].contains("X-Minecraft-Username: Alex123"));
+        assert!(!requests[1].contains("X-Minecraft-"));
+        assert!(requests[1].contains("User-Agent: Minecraft Java/26.3"));
+        assert!(requests[1].contains("ticket=redacted%2B%3D&dup=a&dup=b"));
+        let events: Vec<_> = receive.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Progress::RequestStart,
+                Progress::Retrying400,
+                Progress::DownloadStart(None),
+                ..,
+                Progress::RequestFinished(Ok(()))
+            ]
+        ));
+        assert_eq!(fs::read(&batch.downloaded[0].1).unwrap(), bytes);
+        state.downloaded(batch);
+        let load = state.tick().reload.unwrap();
+        let pack = crate::packs::checked_server_pack(7, &load[0].1, (97, 1)).unwrap();
+        let vanilla = dir.join("base");
+        fs::create_dir_all(vanilla.join("assets")).unwrap();
+        let root = crate::packs::resource_root(&vanilla, &[pack], &dir.join("cache")).unwrap();
+        assert_eq!(
+            fs::read(root.join("assets/example/textures/item/test.png")).unwrap(),
+            b"new"
+        );
+        state.reloaded(true);
+        assert_eq!(
+            state.take_replies(),
+            [
+                (7, action::ACCEPTED),
+                (7, action::DOWNLOADED),
+                (7, action::SUCCESSFULLY_LOADED)
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistent_400_is_not_a_reload_and_cannot_leak_the_url_or_player() {
+        use crate::server_packs::{Prompt, ServerPacks, action};
+        let dir = scratch();
+        let (url, server) = rejecting_cdn(
+            "400 Bad Request",
+            "",
+            b"URL expired, ticket=redacted, player Alex123".to_vec(),
+        );
+        let mut state = ServerPacks::default();
+        state.connect(Prompt::Allowed);
+        state.push(8, &url, None);
+        let (tx, rx) = channel();
+        let batch = run(&dir, &state.tick().download, &headers("Alex123", 1), &tx);
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            rx.try_iter().last(),
+            Some(Progress::RequestFinished(Err(Failure::RejectedTwice(
+                BadRequest::Expired
+            ))))
+        );
+        state.downloaded(batch);
+        assert!(state.tick().reload.is_none());
+        assert_eq!(
+            state.take_replies(),
+            [(8, action::ACCEPTED), (8, action::FAILED_DOWNLOAD)]
+        );
+        let log = fs::read_to_string(dir.join("log.json")).unwrap();
+        assert!(log.contains("400 twice"));
+        for sensitive in ["redacted", "ticket", "Alex123", "127.0.0.1", "URL expired"] {
+            assert!(!log.contains(sensitive));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_retries_for_access_errors_and_no_error_pages_in_the_cache() {
+        let root = scratch();
+        let dir = root.join("cache");
+        for (status, expected) in [
+            ("401 Unauthorized", Failure::Http(401)),
+            ("403 Forbidden", Failure::Http(403)),
+            ("429 Too Many Requests", Failure::Http(429)),
+            ("200 OK", Failure::ErrorPage),
+            ("206 Partial Content", Failure::Http(206)),
+        ] {
+            let (url, srv) = serve(status, b"\xef\xbb\xbf  <!doctype html>".to_vec());
+            let (tx, rx) = channel();
+            let req = Request {
+                id: 1,
+                url,
+                sha1: None,
+            };
+            assert_eq!(
+                download_file_within(&dir, &req, &headers("Alex", 1), MAX_SIZE, &tx, NET_TIMEOUT),
+                Err(expected)
+            );
+            srv.join().unwrap();
+            assert!(!rx.try_iter().any(|e| e == Progress::Retrying400));
+            assert!(!dir.exists() || fs::read_dir(&dir).unwrap().next().is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_cannot_skip_integrity_or_expansion_limits() {
+        let root = scratch();
+        for (limit, expected) in [(4096, Failure::HashMismatch), (512, Failure::TooLarge)] {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&[1; 2048]).unwrap();
+            let (url, srv) =
+                rejecting_cdn("200 OK", "Content-Encoding: gzip\r\n", gz.finish().unwrap());
+            let req = Request {
+                id: 1,
+                url,
+                sha1: Some(sha1(b"expected")),
+            };
+            assert_eq!(
+                download_file_within(
+                    &root,
+                    &req,
+                    &headers("Alex", 1),
+                    limit,
+                    &channel().0,
+                    NET_TIMEOUT
+                ),
+                Err(expected)
+            );
+            srv.join().unwrap();
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

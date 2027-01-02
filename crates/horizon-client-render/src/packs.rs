@@ -464,9 +464,19 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 /// A pack whose compatibility is against `format`.
 fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
-    let compatibility = compatibility_for(&meta, format);
+    Some(pack_from_meta(id, title, source, format, &meta))
+}
+
+fn pack_from_meta(
+    id: String,
+    title: Text,
+    source: Source,
+    format: Format,
+    meta: &serde_json::Value,
+) -> Pack {
+    let compatibility = compatibility_for(meta, format);
     let (raw_description, description_style) = component_root(&meta["pack"]["description"]);
-    Some(Pack {
+    Pack {
         id,
         title,
         description: raw_description.resolve_legacy(),
@@ -474,10 +484,10 @@ fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Opti
         description_style,
         compatible: compatibility == crate::pack_screen::Compat::Compatible,
         compatibility,
-        overlays: overlays_of(&meta, format),
-        filter: filter_of(&meta),
+        overlays: overlays_of(meta, format),
+        filter: filter_of(meta),
         source,
-    })
+    }
 }
 /// Built-in and `resourcepacks/` packs (vanilla itself excluded), sorted like
 /// the pack screen (built-ins first, then by name).
@@ -981,13 +991,64 @@ pub fn server_pack(id: u128, path: &Path) -> Option<Pack> {
 
 /// A server can provide a common base and a different overlay for each client.
 pub fn server_pack_for(id: u128, path: &Path, format: Format) -> Option<Pack> {
-    let file = path.file_name()?.to_string_lossy();
-    pack_for(
+    checked_server_pack(id, path, format).ok()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerPackError {
+    Archive,
+    MissingMetadata,
+    InvalidMetadata,
+}
+
+/// Keep ZIP, missing metadata and invalid JSON failures distinguishable without
+/// passing paths, server-supplied descriptions or parser output to the HUD.
+pub fn checked_server_pack(id: u128, path: &Path, format: Format) -> Result<Pack, ServerPackError> {
+    use ServerPackError::{Archive, InvalidMetadata, MissingMetadata};
+    let file = path.file_name().ok_or(Archive)?.to_string_lossy();
+    let zip = Zip::open(path).map_err(|_| Archive)?;
+    // Also accept a ZIP exported with one containing folder. Never guess
+    // between packs, choose an overlay as a root, or bypass stays_inside.
+    let wrapper = if zip.contains("pack.mcmeta") {
+        None
+    } else {
+        let mut roots = zip.names().filter_map(|name| {
+            let folder = name.strip_suffix("/pack.mcmeta")?;
+            (!folder.contains('/') && stays_inside(folder)).then_some(folder)
+        });
+        let folder = roots.next().ok_or(MissingMetadata)?;
+        if roots.next().is_some() || zip.names().any(|name| name.starts_with("assets/")) {
+            return Err(MissingMetadata);
+        }
+        let prefix = format!("{folder}/assets/");
+        if !zip
+            .names()
+            .any(|name| name.starts_with(&prefix) && stays_inside(name))
+        {
+            return Err(MissingMetadata);
+        }
+        Some(folder)
+    };
+    let key = wrapper.map_or_else(|| "pack.mcmeta".to_owned(), |d| format!("{d}/pack.mcmeta"));
+    let bytes = zip.read(&key).map_err(|_| InvalidMetadata)?;
+    let meta = parse_meta(&bytes).ok_or(InvalidMetadata)?;
+    if !meta["pack"].is_object() {
+        return Err(InvalidMetadata);
+    }
+    let mut pack = pack_from_meta(
         format!("server/{id:032x}/{file}"),
         Text::translate("resourcePack.server.name", &[]),
         Source::Zip(path.to_path_buf()),
         format,
-    )
+        &meta,
+    );
+    if let Some(folder) = wrapper {
+        for overlay in &mut pack.overlays {
+            *overlay = format!("{folder}/{overlay}");
+        }
+        pack.overlays.insert(0, folder.to_owned());
+    }
+    Ok(pack)
 }
 /// The packs to apply for an options.txt `resourcePacks` list (bottom first).
 pub fn enabled(all: &[Pack], ids: &[String]) -> Vec<Pack> {
@@ -1254,6 +1315,52 @@ mod tests {
         );
         assert!(is_downloaded_pack_id(server));
         assert!(!is_downloaded_pack_id("file/Mine"));
+    }
+
+    #[test]
+    fn invalid_server_archives_report_the_failing_stage_and_do_not_guess_a_root() {
+        use ServerPackError::*;
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("horizon-archive-test-{}.zip", std::process::id()));
+        fs::write(&path, "not a zip").unwrap();
+        assert_eq!(
+            checked_server_pack(1, &path, RESOURCE_FORMAT).unwrap_err(),
+            Archive
+        );
+        for (files, expected) in [
+            (vec!["pack.mcmeta"], InvalidMetadata),
+            (vec!["not-a-pack.txt"], MissingMetadata),
+            (
+                vec!["../pack.mcmeta", "../assets/a/icon.png"],
+                MissingMetadata,
+            ),
+            (
+                vec!["one/pack.mcmeta", "one/assets/a/a.png", "two/pack.mcmeta"],
+                MissingMetadata,
+            ),
+            (
+                vec![
+                    "assets/a/a.png",
+                    "overlay/pack.mcmeta",
+                    "overlay/assets/a/a.png",
+                ],
+                MissingMetadata,
+            ),
+        ] {
+            let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for file in files {
+                z.start_file(file, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                z.write_all(b"broken").unwrap();
+            }
+            z.finish().unwrap();
+            assert_eq!(
+                checked_server_pack(1, &path, RESOURCE_FORMAT).unwrap_err(),
+                expected
+            );
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

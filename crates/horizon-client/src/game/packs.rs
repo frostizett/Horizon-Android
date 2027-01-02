@@ -280,6 +280,7 @@ impl Game<'_> {
             return;
         };
         self.pack_reload = None;
+        let stage_failed = staged.is_err();
         let result =
             staged.and_then(|staged| self.apply_staged_pack(staged).map_err(|e| e.to_string()));
         match kind {
@@ -290,6 +291,13 @@ impl Game<'_> {
             }
             ReloadKind::Server => {
                 if let Err(e) = &result {
+                    self.server_packs
+                        .reload_error
+                        .get_or_insert(if stage_failed {
+                            "Сбой чтения ресурсов"
+                        } else {
+                            "Сбой отрисовки"
+                        });
                     log::warn!("Horizon: server resource pack reload failed: {e}");
                 }
                 self.finish_pack_reload(result.is_ok());
