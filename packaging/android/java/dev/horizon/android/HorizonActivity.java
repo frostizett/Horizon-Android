@@ -226,9 +226,24 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != 4101 && request != 4102 && request != 4103) return;
+        if (request != 4101 && request != 4102 && request != 4103 && request != 4104) return;
         try {
             android.net.Uri uri = (data == null) ? null : data.getData();
+            if (request == 4104 && result == RESULT_OK && data != null) {
+                // Forward only the temporary read grants selected by the user.
+                org.json.JSONArray selected = new org.json.JSONArray();
+                android.content.ClipData clip = data.getClipData();
+                if (clip != null) {
+                    for (int i = 0; i < Math.min(5, clip.getItemCount()); i++) {
+                        android.net.Uri item = clip.getItemAt(i).getUri();
+                        if (item != null) selected.put(item.toString());
+                    }
+                } else if (uri != null) {
+                    selected.put(uri.toString());
+                }
+                nativeDocumentResult(request, result, selected.toString());
+                return;
+            }
             if (result == -1 && uri != null && request == 4102) {
                 try {
                     final int takeFlags = data.getFlags()

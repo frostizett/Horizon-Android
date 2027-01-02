@@ -357,6 +357,7 @@ pub(super) enum Action {
     ChooseCacheBudget(u32),
     ToggleBundled(&'static str),
     WorldFiles,
+    ImportSettings,
     GameFiles,
     WorkerLimit,
     ChooseWorkerLimit(u32),
@@ -6614,7 +6615,7 @@ impl Launcher {
             }
             SettingsCategory::Diagnostics => {
                 let c = &self.catalog.config;
-                let count = 7;
+                let count = 8;
                 let max_scroll = (count as f32 * step_y - (list_bottom - list_top)).max(0.0);
                 self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
                 self.list_view = Some([list_top, list_bottom, max_scroll]);
@@ -6626,7 +6627,7 @@ impl Launcher {
                     "Runtime Healthy"
                 };
 
-                let rows: [(&str, &str, SettingControl<'_>); 7] = [
+                let rows: [(&str, &str, SettingControl<'_>); 8] = [
                     (
                         "RUNTIME HEALTH & CRASH DIAGNOSTICS",
                         "Live engine summary, shader/Vulkan health check, crash logs & ZIP bundle export",
@@ -6661,6 +6662,11 @@ impl Launcher {
                         "World backup & file manager",
                         "Open worlds folder in system Files to back up or copy saves",
                         SettingControl::Button("World Files", Action::WorldFiles, false),
+                    ),
+                    (
+                        "Копировать настройки в новый профиль",
+                        "Выберите файлы в Horizon Android → Configuration",
+                        SettingControl::Button("Импорт", Action::ImportSettings, false),
                     ),
                 ];
 
@@ -7379,6 +7385,11 @@ impl Launcher {
                 self.catalog.status = if crate::platform::open_documents(crate::document_store::ROOT) {
                     "Game files opened. Worlds, mods, packs, shaders and reports are available here."
                 } else { "Open system Files > Horizon Android." }.into();
+            }
+            Some(Action::ImportSettings) => {
+                if let Err(error) = crate::documents::begin_settings(self.home.clone()) {
+                    self.catalog.status = error;
+                }
             }
             Some(Action::WorldFiles) => {
                 let id = crate::document_store::folder_id(self.catalog.config.profile, "worlds");

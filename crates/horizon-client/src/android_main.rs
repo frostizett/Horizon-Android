@@ -40,6 +40,8 @@ mod document_bridge;
 mod document_provider;
 #[path = "android/document_store.rs"]
 mod document_store;
+#[path = "android/settings_transfer.rs"]
+mod settings_transfer;
 #[path = "android/documents.rs"]
 mod documents;
 #[path = "android/exit_reports.rs"]

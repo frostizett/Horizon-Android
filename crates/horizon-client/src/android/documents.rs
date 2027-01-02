@@ -23,6 +23,7 @@ struct Request {
     appearance: Option<crate::skins::library::Kind>,
     target_dir: Option<PathBuf>,
     control_import: bool,
+    settings_import: bool,
     export_bytes: Option<(Vec<u8>, String)>,
     export_source_path: Option<(PathBuf, String)>,
     home: PathBuf,
@@ -38,6 +39,7 @@ pub struct Notice {
     pub text: String,
     pub changed: bool,
     pub kind: Option<Kind>,
+    pub imported_profile: Option<u32>,
 }
 #[derive(Default)]
 struct State {
@@ -100,6 +102,7 @@ fn notice(text: impl Into<String>, changed: bool) {
         text,
         changed,
         kind: None,
+        imported_profile: None,
     });
 }
 
@@ -111,6 +114,7 @@ fn imported(text: impl Into<String>, kind: Kind) {
         text,
         changed: true,
         kind: Some(kind),
+        imported_profile: None,
     });
 }
 
@@ -120,6 +124,7 @@ pub fn poll() -> Option<Notice> {
             text: "Content files changed. Reload packs to apply.".into(),
             changed: true,
             kind: None,
+            imported_profile: None,
         });
     }
     STATE
@@ -127,6 +132,36 @@ pub fn poll() -> Option<Notice> {
         .unwrap_or_else(|e| e.into_inner())
         .notice
         .take()
+}
+
+pub fn begin_settings(home: PathBuf) -> std::result::Result<(), String> {
+    if busy() {
+        return Err("Дождитесь окончания импорта".into());
+    }
+    CANCEL.store(false, Ordering::Relaxed);
+    crate::platform::hide();
+    {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.status_title = "Копирование настроек".into();
+        s.status_detail = "Horizon Android → Configuration".into();
+        s.progress = Some(0.05);
+        s.request = Some(Request {
+            kind: Kind::Packs,
+            appearance: None,
+            target_dir: None,
+            settings_import: true,
+            control_import: false,
+            export_bytes: None,
+            export_source_path: None,
+            home,
+            cache: PathBuf::new(),
+        });
+    }
+    if !crate::native_ime::pick_settings() {
+        picker_failed("Android file picker is unavailable");
+        return Err("Не удалось открыть приложение «Файлы»".into());
+    }
+    Ok(())
 }
 
 pub fn begin(kind: Kind, home: PathBuf) -> std::result::Result<(), String> {
@@ -147,6 +182,7 @@ pub fn begin(kind: Kind, home: PathBuf) -> std::result::Result<(), String> {
             kind,
             appearance: None,
             target_dir: None,
+            settings_import: false,
             control_import: false,
             export_bytes: None,
             export_source_path: None,
@@ -193,6 +229,7 @@ pub fn begin_appearance(
             kind: Kind::Packs,
             appearance: Some(kind),
             target_dir: None,
+            settings_import: false,
             control_import: false,
             export_bytes: None,
             export_source_path: None,
@@ -227,6 +264,7 @@ pub fn begin_into_dir(target_dir: PathBuf) -> std::result::Result<(), String> {
             kind: Kind::Packs,
             appearance: None,
             target_dir: Some(target_dir),
+            settings_import: false,
             control_import: false,
             export_bytes: None,
             export_source_path: None,
@@ -261,6 +299,7 @@ pub fn begin_folder_into_dir(target_dir: PathBuf) -> std::result::Result<(), Str
             kind: Kind::Packs,
             appearance: None,
             target_dir: Some(target_dir),
+            settings_import: false,
             control_import: false,
             export_bytes: None,
             export_source_path: None,
@@ -296,6 +335,7 @@ pub fn begin_control_import(game_home: PathBuf) -> std::result::Result<(), Strin
             kind: Kind::Packs,
             appearance: None,
             target_dir: None,
+            settings_import: false,
             control_import: true,
             export_bytes: None,
             export_source_path: None,
@@ -338,6 +378,7 @@ pub fn begin_control_export(
             kind: Kind::Packs,
             appearance: None,
             target_dir: None,
+            settings_import: false,
             control_import: false,
             export_bytes: Some((bytes, suggested_name.clone())),
             export_source_path: None,
@@ -381,6 +422,7 @@ pub fn begin_file_export(
             kind: Kind::Packs,
             appearance: None,
             target_dir: None,
+            settings_import: false,
             control_import: false,
             export_bytes: None,
             export_source_path: Some((source_path, suggested_name.clone())),
@@ -493,7 +535,7 @@ pub extern "system" fn document_result(
     result: i32,
     uri: JString<'_>,
 ) {
-    if request != 4101 && request != 4102 && request != 4103 {
+    if !matches!(request, 4101..=4104) {
         return;
     }
     let pending = STATE
@@ -516,7 +558,9 @@ pub extern "system" fn document_result(
         if request == 4103 {
             if let Some((_, name)) = pending.export_source_path {
                 notice(
-                    format!("'{name}' is on clipboard — open any folder in File Manager and tap Paste."),
+                    format!(
+                        "'{name}' is on clipboard — open any folder in File Manager and tap Paste."
+                    ),
                     false,
                 );
             } else {
@@ -541,7 +585,13 @@ pub extern "system" fn document_result(
         notice("Could not read the selected document", false);
         return;
     };
-    if !uri.starts_with("content://") || uri.len() > 8192 {
+    if pending.settings_import != (request == 4104)
+        || if pending.settings_import {
+            uri.len() > 65536
+        } else {
+            !uri.starts_with("content://") || uri.len() > 8192
+        }
+    {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.working = false;
         st.progress = None;
@@ -673,7 +723,10 @@ pub extern "system" fn document_result(
                     if let Some(err_msg) = folder_name.strip_prefix("ERROR:") {
                         return Err(err_msg.trim().to_owned().into());
                     }
-                    notice(format!("Imported folder '{folder_name}' successfully!"), true);
+                    notice(
+                        format!("Imported folder '{folder_name}' successfully!"),
+                        true,
+                    );
                     Ok(())
                 })();
                 {
@@ -709,6 +762,44 @@ pub extern "system" fn document_result(
         .spawn(move || {
             let result = (|| -> Result<()> {
                 let mut env = vm.attach_current_thread()?;
+                if pending.settings_import {
+                    let uris: Vec<String> = serde_json::from_str(&uri)?;
+                    if !(1..=4).contains(&uris.len()) {
+                        return Err("Выберите от одного до четырёх файлов настроек".into());
+                    }
+                    let mut files = Vec::new();
+                    for selected in uris {
+                        if !selected.starts_with("content://") || selected.len() > 8192 {
+                            return Err("Некорректная ссылка на настройки".into());
+                        }
+                        if CANCEL.load(Ordering::Relaxed) {
+                            return Err("Отменено".into());
+                        }
+                        let opened = crate::document_bridge::open(
+                            &mut env,
+                            activity.as_obj(),
+                            &selected,
+                            "",
+                        );
+                        if opened.is_err() {
+                            let _ = env.exception_clear();
+                        }
+                        let (file, name) = opened
+                            .map_err(|_| "Закройте игру в старой Turbo и повторите импорт")?;
+                        files.push((name, file));
+                    }
+                    let profile = crate::settings_transfer::import(&pending.home, files)?;
+                    let text = "Настройки скопированы в новый профиль".to_owned();
+                    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    s.notice = Some(Notice {
+                        text: text.clone(),
+                        kind: None,
+                        changed: true,
+                        imported_profile: Some(profile),
+                    });
+                    s.toast = Some((text, std::time::Instant::now()));
+                    return Ok(());
+                }
                 let fallback = if pending.kind == Kind::Mods {
                     "import.hmod"
                 } else {
@@ -756,8 +847,11 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
         if CANCEL.load(Ordering::Relaxed) {
             return Err("Import cancelled".into());
         }
-        let meta =
-            horizon_client::touch::Settings::detect_and_import_preset(&request.home, &bytes, &name)?;
+        let meta = horizon_client::touch::Settings::detect_and_import_preset(
+            &request.home,
+            &bytes,
+            &name,
+        )?;
         notice(
             format!(
                 "Imported {} preset '{}' into {}/{}.json",
@@ -862,11 +956,15 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                 on.disabled.remove(&mod_id);
                 on.enabled.insert(mod_id.clone());
                 if ext == "mrpack" {
-                    if let Ok((pack, rows, count)) = horizon_port_pack::android_port::port_modpack_natively(
-                        &dest,
-                        profile_root,
-                        &|stage_msg, p| set_progress("Porting .mrpack Modpack...", stage_msg, Some(p)),
-                    ) {
+                    if let Ok((pack, rows, count)) =
+                        horizon_port_pack::android_port::port_modpack_natively(
+                            &dest,
+                            profile_root,
+                            &|stage_msg, p| {
+                                set_progress("Porting .mrpack Modpack...", stage_msg, Some(p))
+                            },
+                        )
+                    {
                         imported(
                             format!(
                                 "horizon-port-pack: Ported '{}' ({count} mods carried over from {} files)!",
@@ -879,7 +977,9 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                     }
                 }
                 if ext == "hpack" {
-                    if let Ok(count) = horizon_client::jar_transpiler::install_hpack_modpack(&dest, profile_root) {
+                    if let Ok(count) =
+                        horizon_client::jar_transpiler::install_hpack_modpack(&dest, profile_root)
+                    {
                         imported(
                             format!("Installed Horizon Modpack '{mod_id}' ({count} mods enabled)!"),
                             Kind::Mods,
@@ -888,7 +988,12 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                     }
                 }
                 if ext == "hnmod" {
-                    if let Ok(compiled) = horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(&dest, profile_root) {
+                    if let Ok(compiled) =
+                        horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(
+                            &dest,
+                            profile_root,
+                        )
+                    {
                         on.disabled.remove(&compiled.id);
                         on.enabled.insert(compiled.id.clone());
                         on.save(profile_root);
@@ -903,7 +1008,11 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                     }
                 }
                 if ext == "jar"
-                    && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&dest, profile_root)
+                    && let Ok(transpiled) =
+                        horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(
+                            &dest,
+                            profile_root,
+                        )
                 {
                     on.disabled.remove(&transpiled.id);
                     on.enabled.insert(transpiled.id.clone());
@@ -1061,11 +1170,14 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                 on.disabled.remove(&mod_id);
                 on.enabled.insert(mod_id.clone());
                 if ext == "mrpack"
-                    && let Ok((pack, rows, count)) = horizon_port_pack::android_port::port_modpack_natively(
-                        &target,
-                        &request.home,
-                        &|stage_msg, p| set_progress("Porting .mrpack Modpack...", stage_msg, Some(p)),
-                    )
+                    && let Ok((pack, rows, count)) =
+                        horizon_port_pack::android_port::port_modpack_natively(
+                            &target,
+                            &request.home,
+                            &|stage_msg, p| {
+                                set_progress("Porting .mrpack Modpack...", stage_msg, Some(p))
+                            },
+                        )
                 {
                     transpiled_msg = Some(format!(
                         "horizon-port-pack: Ported '{}' ({count} mods carried over from {} files) — ready in game!",
@@ -1073,13 +1185,20 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                         rows.len()
                     ));
                 } else if ext == "hpack"
-                    && let Ok(count) = horizon_client::jar_transpiler::install_hpack_modpack(&target, &request.home)
+                    && let Ok(count) = horizon_client::jar_transpiler::install_hpack_modpack(
+                        &target,
+                        &request.home,
+                    )
                 {
                     transpiled_msg = Some(format!(
                         "Installed Horizon Modpack '{mod_id}' ({count} mods enabled) — ready in game!"
                     ));
                 } else if ext == "hnmod"
-                    && let Ok(compiled) = horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(&target, &request.home)
+                    && let Ok(compiled) =
+                        horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(
+                            &target,
+                            &request.home,
+                        )
                 {
                     on.disabled.remove(&compiled.id);
                     on.enabled.insert(compiled.id.clone());
@@ -1088,7 +1207,11 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                         compiled.title, compiled.id
                     ));
                 } else if ext == "jar"
-                    && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&target, &request.home)
+                    && let Ok(transpiled) =
+                        horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(
+                            &target,
+                            &request.home,
+                        )
                 {
                     on.disabled.remove(&transpiled.id);
                     on.enabled.insert(transpiled.id.clone());
@@ -1200,9 +1323,16 @@ pub fn resolve(choice: Choice) {
             on.disabled.remove(mod_id);
             on.enabled.insert(mod_id.to_owned());
             if fname.ends_with(".hnmod") {
-                let _ = horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(&c.target, profile_root);
+                let _ = horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(
+                    &c.target,
+                    profile_root,
+                );
             } else if fname.ends_with(".jar")
-                && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&c.target, profile_root)
+                && let Ok(transpiled) =
+                    horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(
+                        &c.target,
+                        profile_root,
+                    )
             {
                 on.disabled.remove(&transpiled.id);
                 on.enabled.insert(transpiled.id);
@@ -1250,10 +1380,7 @@ pub fn tap(x: f32, y: f32) -> bool {
         .hits
         .iter()
         .find(|(r, _)| {
-            x >= r[0] - 8.0
-                && x <= r[0] + r[2] + 8.0
-                && y >= r[1] - 8.0
-                && y <= r[1] + r[3] + 8.0
+            x >= r[0] - 8.0 && x <= r[0] + r[2] + 8.0 && y >= r[1] - 8.0 && y <= r[1] + r[3] + 8.0
         })
         .map(|(_, c)| *c);
     if let Some(choice) = choice {

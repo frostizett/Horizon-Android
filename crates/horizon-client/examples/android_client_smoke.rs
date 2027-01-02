@@ -44,8 +44,14 @@ mod official_install;
 #[path = "../src/resource_install.rs"]
 mod resource_install;
 #[cfg(test)]
+#[path = "smoke/server_items.rs"]
+mod server_items;
+#[cfg(test)]
 #[path = "../src/server_packs.rs"]
 mod server_packs;
+#[cfg(test)]
+#[path = "../src/android/settings_transfer.rs"]
+mod settings_transfer;
 #[cfg(test)]
 #[path = "../src/ui_theme.rs"]
 mod ui_theme;

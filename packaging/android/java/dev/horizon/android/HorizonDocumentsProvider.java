@@ -44,6 +44,9 @@ public final class HorizonDocumentsProvider extends DocumentsProvider {
                 for (String column : columns) {
                     Object value = data.opt(column);
                     if ("icon".equals(column)) value = getContext().getApplicationInfo().icon;
+                    if ("title".equals(column) && "roots".equals(operation)) {
+                        value = getContext().getApplicationInfo().loadLabel(getContext().getPackageManager()).toString();
+                    }
                     row.add(value == JSONObject.NULL ? null : value);
                 }
             }

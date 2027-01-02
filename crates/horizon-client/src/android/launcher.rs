@@ -967,7 +967,17 @@ impl ApplicationHandler for Launcher {
         if let Some(notice) = crate::documents::poll() {
             self.wardrobe.reload();
             self.catalog.status = notice.text;
-            if notice.changed {
+            if let Some(profile) = notice.imported_profile {
+                let previous = self.catalog.config.profile;
+                self.catalog.config.profile = profile;
+                if let Err(error) = self.catalog.config.save(&self.home) {
+                    self.catalog.config.profile = previous;
+                    self.catalog.status = format!("Не удалось выбрать профиль {profile} — {error}");
+                } else {
+                    self.catalog.refresh(&self.home);
+                    self.control_editor = None;
+                }
+            } else if notice.changed {
                 self.catalog.refresh(&self.home);
                 self.catalog.show_installed(notice.kind);
             }

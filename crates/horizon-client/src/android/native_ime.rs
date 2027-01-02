@@ -32,7 +32,7 @@ enum Command {
     Poll,
     Capture(bool),
     Bounds,
-    ImportDocument,
+    ImportDocument { settings: bool },
     ImportFolderTree,
     CreateDocument(String, String),
     Screen(bool, bool),
@@ -350,7 +350,7 @@ impl Ui {
                 }
                 self.enqueue(Command::Bounds);
             }
-            Command::ImportDocument => {
+            Command::ImportDocument { settings } => {
                 let result = (|| -> jni::errors::Result<()> {
                     let action =
                         JObject::from(env.new_string("android.intent.action.OPEN_DOCUMENT")?);
@@ -380,11 +380,24 @@ impl Ui {
                         "(I)Landroid/content/Intent;",
                         &[JValue::Int(1)],
                     )?;
+                    if settings {
+                        let multiple =
+                            JObject::from(env.new_string("android.intent.extra.ALLOW_MULTIPLE")?);
+                        env.call_method(
+                            &intent,
+                            "putExtra",
+                            "(Ljava/lang/String;Z)Landroid/content/Intent;",
+                            &[JValue::Object(&multiple), JValue::Bool(1)],
+                        )?;
+                    }
                     env.call_method(
                         &self.activity,
                         "startActivityForResult",
                         "(Landroid/content/Intent;I)V",
-                        &[JValue::Object(&intent), JValue::Int(4101)],
+                        &[
+                            JValue::Object(&intent),
+                            JValue::Int(if settings { 4104 } else { 4101 }),
+                        ],
                     )?;
                     Ok(())
                 })();
@@ -447,8 +460,7 @@ impl Ui {
                         "(Ljava/lang/String;)Landroid/content/Intent;",
                         &[JValue::Object(&mime)],
                     )?;
-                    let extra_title =
-                        JObject::from(env.new_string("android.intent.extra.TITLE")?);
+                    let extra_title = JObject::from(env.new_string("android.intent.extra.TITLE")?);
                     let title_val = JObject::from(env.new_string(&suggested_name)?);
                     env.call_method(
                         &intent,
@@ -822,7 +834,14 @@ pub fn pick_document() -> bool {
     let Some(ui) = UI.get().filter(|ui| !ui.failed.load(Ordering::Acquire)) else {
         return false;
     };
-    ui.enqueue(Command::ImportDocument);
+    ui.enqueue(Command::ImportDocument { settings: false });
+    true
+}
+pub fn pick_settings() -> bool {
+    let Some(ui) = UI.get().filter(|ui| !ui.failed.load(Ordering::Acquire)) else {
+        return false;
+    };
+    ui.enqueue(Command::ImportDocument { settings: true });
     true
 }
 pub fn pick_document_tree() -> bool {
