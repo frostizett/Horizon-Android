@@ -46,6 +46,58 @@ impl Decoder {
         let m = v.maps();
         let r = &mut Reader::new(body);
         let p = match id {
+            // 1.21.x sends flags before visibility, then a formatting ID (not
+            // an optional color), then the two styled components. 1.21.5
+            // replaced the visibility/collision strings with enum IDs.
+            id::SET_PLAYER_TEAM => {
+                let name = r.string(32767)?;
+                let method = r.i8()?;
+                let parameters = if matches!(method, 0 | 2) {
+                    let display_name = r.nbt()?;
+                    let options = r.i8()?;
+                    let (name_tag_visibility, collision_rule) = if v.0 < 770 {
+                        (
+                            match r.string(32767)?.as_str() {
+                                "never" => 1,
+                                "hideForOtherTeams" => 2,
+                                "hideForOwnTeam" => 3,
+                                _ => 0,
+                            },
+                            match r.string(32767)?.as_str() {
+                                "never" => 1,
+                                "pushOtherTeams" => 2,
+                                "pushOwnTeam" => 3,
+                                _ => 0,
+                            },
+                        )
+                    } else {
+                        (r.varint()?, r.varint()?)
+                    };
+                    let color = r.varint()?;
+                    Some(play::TeamParameters {
+                        display_name,
+                        options,
+                        name_tag_visibility,
+                        collision_rule,
+                        color: (0..16).contains(&color).then_some(color),
+                        prefix: r.nbt()?,
+                        suffix: r.nbt()?,
+                    })
+                } else {
+                    None
+                };
+                let players = if matches!(method, 0 | 3 | 4) {
+                    List::<crate::buf::Str>::read(r)?
+                } else {
+                    Vec::new()
+                };
+                C::SetPlayerTeam(play::SetPlayerTeam {
+                    name,
+                    method,
+                    parameters,
+                    players,
+                })
+            }
             id::LOGIN => C::Login(play::Login {
                 player_id: r.i32()?,
                 hardcore: r.bool()?,

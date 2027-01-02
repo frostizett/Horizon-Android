@@ -207,3 +207,76 @@ fn only_770_allows_exact_zero_padding_after_the_dimension_sections() {
     assert!(v.sections(&column, true, Some(24)).is_err());
     assert_eq!(v.sections(&[0; 6], false, Some(2)).unwrap(), [0; 4]);
 }
+
+#[test]
+fn legacy_team_prefix_color_and_members_reach_the_client() {
+    use horizon_world::nbt::Tag;
+    // The fields on the 1.21 wire have a different order than the native writer.
+    for (wire, packet) in [
+        (767, 0x60),
+        (768, 0x67),
+        (769, 0x67),
+        (770, 0x66),
+        (771, 0x66),
+        (772, 0x66),
+        (773, 0x6b),
+        (774, 0x6b),
+    ] {
+        let v = Version::from_status(wire).unwrap();
+        let mut d = Decoder::new(v);
+        assert_eq!(d.packet_id(packet), Some(cb::SET_PLAYER_TEAM));
+        for mode in 0..=4 {
+            let mut w = Writer::new();
+            w.string("rank");
+            w.i8(mode);
+            let prefix = Tag::Compound(std::collections::BTreeMap::from([
+                ("text".into(), Tag::String("\u{e215} ".into())),
+                ("font".into(), Tag::String("test:icons".into())),
+                ("color".into(), Tag::String("#55AAFF".into())),
+            ]));
+            if mode == 0 || mode == 2 {
+                w.nbt(&Tag::String("rank".into()));
+                w.i8(3);
+                if wire <= 769 {
+                    w.string("hideForOtherTeams");
+                    w.string("pushOwnTeam");
+                } else {
+                    w.varint(2);
+                    w.varint(3);
+                }
+                w.varint(if mode == 0 { 11 } else { 21 });
+                w.nbt(&prefix);
+                w.nbt(&Tag::String("!".into()));
+            }
+            if matches!(mode, 0 | 3 | 4) {
+                w.varint(1);
+                w.string("TestPlayer");
+            }
+            let Some(C::SetPlayerTeam(team)) = d.decode(cb::SET_PLAYER_TEAM, &w.data).unwrap()
+            else {
+                panic!("team dropped")
+            };
+            assert_eq!(team.method, mode);
+            assert_eq!(team.name, "rank");
+            if matches!(mode, 0 | 2) {
+                let p = team.parameters.unwrap();
+                assert_eq!(p.color, (mode == 0).then_some(11));
+                assert_eq!(p.prefix, prefix);
+                assert_eq!(p.suffix, Tag::String("!".into()));
+                assert_eq!(
+                    (p.name_tag_visibility, p.collision_rule, p.options),
+                    (2, 3, 3)
+                );
+            } else {
+                assert!(team.parameters.is_none());
+            }
+            if matches!(mode, 0 | 3 | 4) {
+                assert_eq!(team.players, ["TestPlayer"]);
+            } else {
+                assert!(team.players.is_empty());
+            }
+            w.data.pop();
+            assert!(d.decode(cb::SET_PLAYER_TEAM, &w.data).is_err());
+        }
+    }
+}
