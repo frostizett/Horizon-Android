@@ -11,7 +11,73 @@ fn tooltip(kind: i32) -> bool {
         UNBREAKABLE | ENCHANTMENTS | STORED_ENCHANTMENTS | DYED_COLOR | TRIM
     )
 }
+const ATTRIBUTE_MODIFIERS: i32 = 16;
+
 impl Version {
+    // These two unit components have no 26.3 registry ID. They were folded
+    // into tooltip_display in 1.21.5 and carry no bytes of their own.
+    fn legacy_tooltip(self, wire: i32) -> Option<bool> {
+        let first = match self.0 {
+            767 => 14,
+            768 | 769 => 15,
+            _ => return None,
+        };
+        (wire == first || wire == first + 1).then_some(wire != first)
+    }
+
+    fn component(self, kind: i32, r: &mut Reader) -> Result<Component> {
+        match kind {
+            CUSTOM_MODEL_DATA if self.0 < 769 => Ok(Component::CustomModelData {
+                floats: vec![r.varint()? as f32],
+                flags: Vec::new(),
+                strings: Vec::new(),
+                colors: Vec::new(),
+            }),
+            PROFILE if self.0 < 773 => {
+                let name = if r.bool()? { Some(r.string(64)?) } else { None };
+                let id = if r.bool()? { Some(r.uuid()?) } else { None };
+                let mut properties = Vec::new();
+                for _ in 0..r.count(1024)? {
+                    let p = login::Property::read(r)?;
+                    properties.push((p.name, p.value, p.signature));
+                }
+                Ok(Component::Profile(crate::item::Profile {
+                    name,
+                    id,
+                    properties,
+                    skin: Default::default(),
+                }))
+            }
+            ATTRIBUTE_MODIFIERS if self.0 < 771 => {
+                // Older modifiers lack the per-entry display enum. Reading
+                // one more varint here consumes the next component or slot.
+                let count = r.count(1024)?;
+                let mut native = Writer::new();
+                native.varint(count as i32);
+                for _ in 0..count {
+                    native.varint(self.maps().attribute.map(r.varint()?)?);
+                    native.string(&r.string(32767)?);
+                    native.f64(r.f64()?);
+                    native.varint(r.varint()?);
+                    native.varint(r.varint()?);
+                    native.varint(0);
+                }
+                Ok(Component::Raw(native.data))
+            }
+            TOOLTIP_DISPLAY => {
+                let hide = r.bool()?;
+                let mut hidden = Vec::new();
+                for _ in 0..r.count(256)? {
+                    if let Some(id) = self.maps().data_component_type.get(r.varint()?) {
+                        hidden.push(id);
+                    }
+                }
+                Ok(Component::TooltipDisplay { hide, hidden })
+            }
+            _ => Component::read(kind, r),
+        }
+    }
+
     pub(super) fn stack(self, r: &mut Reader) -> Result<Option<Stack>> {
         let count = r.varint()?;
         if count == 0 {
@@ -24,16 +90,31 @@ impl Version {
         let mut stack = Stack::new(m.item.map(r.varint()?)?, count);
         let add = r.count(256)?;
         let remove = r.count(256)?;
+        let mut hidden = Vec::new();
+        let mut hide = false;
         for _ in 0..add {
-            let kind = m.data_component_type.map(r.varint()?)?;
-            let value = Component::read(kind, r)?;
-            if self.0 <= 769 && tooltip(kind) {
-                r.bool()?;
+            let wire = r.varint()?;
+            if let Some(all) = self.legacy_tooltip(wire) {
+                hide |= all;
+                continue;
+            }
+            let kind = m.data_component_type.map(wire)?;
+            let value = self.component(kind, r)?;
+            if self.0 <= 769 && (tooltip(kind) || kind == ATTRIBUTE_MODIFIERS) && !r.bool()? {
+                hidden.push(kind);
             }
             stack.added.push((kind, value));
         }
+        if hide || !hidden.is_empty() {
+            stack
+                .added
+                .push((TOOLTIP_DISPLAY, Component::TooltipDisplay { hide, hidden }));
+        }
         for _ in 0..remove {
-            stack.removed.push(m.data_component_type.map(r.varint()?)?);
+            let wire = r.varint()?;
+            if self.legacy_tooltip(wire).is_none() {
+                stack.removed.push(m.data_component_type.map(wire)?);
+            }
         }
         Ok(Some(stack))
     }

@@ -280,3 +280,125 @@ fn legacy_team_prefix_color_and_members_reach_the_client() {
         }
     }
 }
+
+#[test]
+fn server_weapon_components_leave_the_following_slot_readable() {
+    use crate::item::{Component, component::*};
+    for wire in 767..=774 {
+        let v = Version::from_status(wire).unwrap();
+        let mut d = Decoder::new(v);
+        let mut w = Writer::new();
+        // Full two-slot menu. A single misread component used to lose every icon.
+        w.varint(0);
+        w.varint(8);
+        w.varint(2);
+        w.varint(1);
+        w.varint(800);
+        let (attribute, custom, profile, hide) = match wire {
+            767 => (12, 13, 47, 15),
+            768 | 769 => (13, 14, 57, 16),
+            770..=773 => (13, 14, 61, 15),
+            _ => (16, 17, 68, 18),
+        };
+        w.varint(3 + i32::from(wire >= 768));
+        w.varint(0);
+        w.varint(attribute);
+        w.varint(1);
+        w.varint(0);
+        w.string("example:reach");
+        w.f64(4.0);
+        w.varint(0);
+        w.varint(1);
+        if wire < 770 {
+            w.bool(false);
+        }
+        if wire >= 771 {
+            w.varint(0);
+        }
+        w.varint(hide);
+        if wire >= 770 {
+            w.bool(true);
+            w.varint(1);
+            w.varint(custom);
+        }
+        w.varint(custom);
+        if wire < 769 {
+            w.varint(512);
+        } else {
+            w.varint(1);
+            w.f32(512.0);
+            w.varint(1);
+            w.bool(true);
+            w.varint(1);
+            w.string("rare");
+            w.varint(1);
+            w.i32(0x55aaff);
+        }
+        if wire >= 768 {
+            w.varint(if wire == 774 { 10 } else { 7 });
+            w.string("example:weapon");
+        }
+        w.varint(1);
+        w.varint(801);
+        w.varint(1);
+        w.varint(0);
+        w.varint(profile);
+        if wire >= 773 {
+            w.u8(0);
+        }
+        w.bool(true);
+        w.string("Icon");
+        w.bool(false);
+        w.varint(1);
+        w.string("textures");
+        w.string("fixture");
+        w.bool(false);
+        if wire >= 773 {
+            for _ in 0..4 {
+                w.bool(false);
+            }
+        }
+        w.varint(0);
+        let Some(C::ContainerSetContent(menu)) = d
+            .decode(cb::CONTAINER_SET_CONTENT, &w.data)
+            .unwrap_or_else(|e| panic!("{wire}: {e}"))
+        else {
+            panic!("dropped")
+        };
+        let weapon = menu.items[0].as_ref().unwrap();
+        let Some(Component::CustomModelData {
+            floats,
+            flags,
+            strings,
+            colors,
+        }) = weapon.component(CUSTOM_MODEL_DATA)
+        else {
+            panic!("model data missing")
+        };
+        assert_eq!(floats, &[512.0]);
+        if wire >= 769 {
+            assert_eq!(colors, &[0x55aaff]);
+            assert_eq!(strings, &["rare"]);
+            assert_eq!(flags, &[true]);
+        }
+        if wire >= 768 {
+            assert_eq!(
+                weapon.component(ITEM_MODEL),
+                Some(&Component::Ident("example:weapon".into()))
+            );
+        }
+        assert!(matches!(
+            weapon.component(TOOLTIP_DISPLAY),
+            Some(Component::TooltipDisplay { hide: true, .. })
+        ));
+        let Some(Component::Profile(icon)) = menu.items[1].as_ref().unwrap().component(PROFILE)
+        else {
+            panic!("profile missing")
+        };
+        assert_eq!(icon.name.as_deref(), Some("Icon"));
+        assert_eq!(icon.properties[0].1, "fixture");
+        assert!(menu.carried.is_none());
+        w.data.truncate(w.data.len() - 2);
+        assert!(d.decode(cb::CONTAINER_SET_CONTENT, &w.data).is_err());
+    }
+}
