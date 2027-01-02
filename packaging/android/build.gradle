@@ -13,6 +13,7 @@ android {
     compileSdk 35
     defaultConfig {
         applicationId providers.gradleProperty('appId').getOrElse('dev.horizon.turbo')
+        manifestPlaceholders = [turboLabel: providers.gradleProperty('devBuild').getOrElse('') == 'packs' ? 'Turbo Packs' : 'Horizon Turbo']
         minSdk providers.gradleProperty('minSdk').getOrElse('28').toInteger()
         targetSdk 35
         versionCode providers.gradleProperty('devVersionCode').getOrElse('31').toInteger()
